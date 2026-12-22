@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stitch &amp; Spark: Rift for Two</title>
+  <meta name="description" content="Online split-screen 3D co-op action-platformer for PC with full Xbox and PlayStation controller support." />
+  <link rel="icon" type="image/png" href="./assets/icon.png" />
+  <link rel="stylesheet" href="./styles/main.css" />
+</head>
+<body>
+  <canvas id="game-canvas" aria-label="Stitch and Spark 3D game viewport"></canvas>
+
+  <!-- Split-screen divider & full-screen partner marker -->
+  <div id="split-divider" class="split-divider hidden"></div>
+  <div id="partner-marker" class="partner-marker hidden">PARTNER</div>
+
+  <!-- TITLE SCREEN -->
+  <section id="screen-title" class="overlay-screen title-screen">
+    <div class="title-backdrop"></div>
+    <div class="title-vignette"></div>
+    <div class="title-layout">
+      <div class="title-brand">
+        <p class="title-eyebrow">Online Split-Screen Co-op · PC Edition</p>
+        <h1 class="title-heading">
+          <span class="brand-stitch">Stitch</span>
+          <span class="brand-amp">&amp;</span>
+          <span class="brand-spark">Spark</span>
+        </h1>
+        <p class="title-subhead">Rift for Two</p>
+        <p class="title-desc">
+          Two contrasting creators. One overloaded Story-Loom. Freeze clockwork gears, launch across sky-foundries, and shatter Archivist Prime together — online or on one PC.
+        </p>
+        <div class="controller-status">
+          <span id="controller-status-dot" class="status-dot"></span>
+          <span id="controller-status-text">Keyboard &amp; Mouse Ready</span>
+        </div>
+      </div>
+
+      <nav class="title-actions" aria-label="Main Menu">
+        <button id="btn-host-online" class="menu-btn primary" data-nav="1">
+          <span class="btn-title">Host Online Co-op</span>
+          <span class="btn-meta">Room Code + Direct IP Server</span>
+        </button>
+        <button id="btn-open-join" class="menu-btn cyan" data-nav="1">
+          <span class="btn-title">Join Friend’s Game</span>
+          <span class="btn-meta">Enter Room Code or IP:Port</span>
+        </button>
+        <button id="btn-local-coop" class="menu-btn" data-nav="1">
+          <span class="btn-title">Local Split-Screen</span>
+          <span class="btn-meta">2 Controllers on One PC</span>
+        </button>
+        <button id="btn-solo-practice" class="menu-btn" data-nav="1">
+          <span class="btn-title">Solo Practice / Bot</span>
+          <span class="btn-meta">Swap Heroes &amp; Command AI Partner</span>
+        </button>
+        <div class="title-secondary-row">
+          <button id="btn-open-settings" class="menu-btn ghost" data-nav="1">Controls &amp; Settings</button>
+          <button id="btn-quit" class="menu-btn ghost" data-nav="1">Quit</button>
+        </div>
+      </nav>
+    </div>
+  </section>
+
+  <!-- CO-OP LOBBY -->
+  <section id="screen-lobby" class="overlay-screen modal-screen hidden">
+    <div class="panel lobby-panel">
+      <header class="panel-header">
+        <div>
+          <h2 id="lobby-mode-title">Host Online Co-op Lobby</h2>
+          <p id="lobby-status-text" class="panel-sub">Share the Room Code with your friend to begin.</p>
+        </div>
+        <span id="lobby-ping-badge" class="status-tag">Ready</span>
+      </header>
+
+      <div class="lobby-codes">
+        <div id="lobby-code-wrap" class="code-card">
+          <span class="code-label">Internet Room Code (Zero Port-Forward)</span>
+          <div class="code-row">
+            <strong id="lobby-room-code" class="code-value">------</strong>
+            <button id="btn-copy-code" class="mini-btn" data-nav="1">Copy</button>
+          </div>
+        </div>
+        <div id="lobby-ip-wrap" class="code-card hidden">
+          <span class="code-label">Direct LAN / VPN Host Address</span>
+          <div class="code-row">
+            <strong id="lobby-direct-ip" class="code-value ip">0.0.0.0:27015</strong>
+            <button id="btn-copy-ip" class="mini-btn" data-nav="1">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="role-grid">
+        <button id="btn-pick-stitch" class="role-card stitch" data-nav="1">
+          <span class="role-badge">Fantasy Draft</span>
+          <h3>Stitch</h3>
+          <p>Handcrafted felt &amp; brass hero. Chrono-Thread Stasis, Giant/Tiny Size-Shift, and Phase-Lock Tether.</p>
+          <span id="stitch-owner-tag" class="role-owner">You</span>
+        </button>
+        <button id="btn-pick-spark" class="role-card spark" data-nav="1">
+          <span class="role-badge">Sci-Fi Draft</span>
+          <h3>Spark</h3>
+          <p>Ceramic exo-architect. Kinetic Grapple-Hammer, Polarity Slingshot Cannon, and Breaker Lance.</p>
+          <span id="spark-owner-tag" class="role-owner">Open Slot</span>
+        </button>
+      </div>
+
+      <div class="chapter-section">
+        <span class="section-label">Starting Chapter</span>
+        <div id="chapter-select-list" class="chapter-grid"></div>
+      </div>
+
+      <footer class="panel-footer">
+        <button id="btn-lobby-back" class="menu-btn ghost" data-nav="1">Back</button>
+        <button id="btn-lobby-launch" class="menu-btn primary" data-nav="1">Launch Adventure</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- JOIN MODAL -->
+  <section id="screen-join" class="overlay-screen modal-screen hidden">
+    <div class="panel narrow-panel">
+      <header class="panel-header">
+        <div>
+          <h2>Join Friend’s Game</h2>
+          <p class="panel-sub">Enter a 6-letter Room Code or Direct Host IP:Port.</p>
+        </div>
+      </header>
+      <div class="join-field-group">
+        <input id="input-join-target" type="text" class="text-input" placeholder="e.g. 7K4M9P or 192.168.1.24:27015" autocomplete="off" data-nav="1" />
+        <button id="btn-join-paste" class="mini-btn" data-nav="1">Paste</button>
+      </div>
+      <p id="join-error-text" class="error-text" role="alert"></p>
+      <footer class="panel-footer">
+        <button id="btn-join-back" class="menu-btn ghost" data-nav="1">Back</button>
+        <button id="btn-join-submit" class="menu-btn cyan" data-nav="1">Connect &amp; Join</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- CONTROLS & SETTINGS -->
+  <section id="screen-settings" class="overlay-screen modal-screen hidden">
+    <div class="panel lobby-panel">
+      <header class="panel-header">
+        <div>
+          <h2>Controls &amp; Settings</h2>
+          <p class="panel-sub">Full Xbox, PlayStation DualSense/DualShock, and Keyboard &amp; Mouse support.</p>
+        </div>
+        <button id="btn-toggle-fullscreen" class="mini-btn" data-nav="1">Fullscreen (F11)</button>
+      </header>
+
+      <div class="settings-grid">
+        <div class="settings-col">
+          <label class="slider-row"><span>Master Volume</span><input id="setting-vol-master" type="range" min="0" max="100" value="75" data-nav="1" /></label>
+          <label class="slider-row"><span>Music Volume</span><input id="setting-vol-music" type="range" min="0" max="100" value="32" data-nav="1" /></label>
+          <label class="slider-row"><span>SFX Volume</span><input id="setting-vol-sfx" type="range" min="0" max="100" value="85" data-nav="1" /></label>
+          <label class="slider-row"><span>Camera Sensitivity</span><input id="setting-cam-sens" type="range" min="30" max="220" value="100" data-nav="1" /></label>
+          <label class="toggle-row"><input id="setting-invert-y" type="checkbox" data-nav="1" /><span>Invert Camera Y-Axis</span></label>
+        </div>
+
+        <table class="controls-table">
+          <thead><tr><th>Action</th><th>Xbox</th><th>PlayStation</th><th>KB + Mouse</th></tr></thead>
+          <tbody>
+            <tr><td>Move / Orbit</td><td>LS / RS</td><td>L3 / R3</td><td>WASD / Mouse</td></tr>
+            <tr><td>Jump / Double Jump</td><td>A</td><td>✕</td><td>Space</td></tr>
+            <tr><td>Air-Dash</td><td>B</td><td>○</td><td>Shift</td></tr>
+            <tr><td>Primary Ability</td><td>RT / X</td><td>R2 / □</td><td>E / LMB</td></tr>
+            <tr><td>Secondary Ability</td><td>LT / Y</td><td>L2 / △</td><td>Q / RMB</td></tr>
+            <tr><td>Revive Partner</td><td>Y</td><td>△</td><td>F</td></tr>
+            <tr><td>Ping / Command Bot</td><td>LB</td><td>L1</td><td>G</td></tr>
+            <tr><td>Toggle Split / Full</td><td>View</td><td>Create</td><td>V</td></tr>
+            <tr><td>Swap Hero (Solo)</td><td>D-Up</td><td>D-Up</td><td>Tab</td></tr>
+            <tr><td>Pause Menu</td><td>Menu</td><td>Options</td><td>Esc</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <footer class="panel-footer">
+        <button id="btn-settings-back" class="menu-btn primary" data-nav="1">Save &amp; Return</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- PAUSE OVERLAY -->
+  <section id="screen-paused" class="overlay-screen modal-screen hidden">
+    <div class="panel narrow-panel">
+      <header class="panel-header">
+        <div>
+          <h2>Paused</h2>
+          <p class="panel-sub">Take a breather or jump between chapters.</p>
+        </div>
+      </header>
+      <div class="pause-actions">
+        <button id="btn-pause-resume" class="menu-btn primary" data-nav="1">Resume</button>
+        <button id="btn-pause-view" class="menu-btn" data-nav="1">Toggle Split / Full-Screen</button>
+        <button id="btn-pause-settings" class="menu-btn" data-nav="1">Controls &amp; Audio</button>
+        <button id="btn-pause-next" class="menu-btn cyan" data-nav="1">Jump to Next Chapter</button>
+        <button id="btn-pause-restart" class="menu-btn" data-nav="1">Restart Chapter</button>
+        <button id="btn-pause-menu" class="menu-btn ghost" data-nav="1">Leave to Main Menu</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- VICTORY OVERLAY -->
+  <section id="screen-victory" class="overlay-screen modal-screen hidden">
+    <div class="panel narrow-panel victory-panel">
+      <p class="title-eyebrow">Story-Loom Restored</p>
+      <h2>Archivist Prime Shattered!</h2>
+      <p class="panel-sub">Stitch and Spark rewrote the ending together.</p>
+      <div id="victory-stats-grid" class="stats-grid"></div>
+      <footer class="panel-footer">
+        <button id="btn-victory-replay" class="menu-btn" data-nav="1">Replay Chapter 3</button>
+        <button id="btn-victory-menu" class="menu-btn primary" data-nav="1">Return to Title</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- IN-GAME SPLIT-SCREEN HUD -->
+  <div id="hud-overlay" class="hud-overlay hidden">
+    <div class="hud-top-bar">
+      <span id="hud-chapter-label" class="hud-pill amber">Ch. 1 · Workshop</span>
+      <span id="hud-objective-text" class="hud-objective">Loading objective...</span>
+      <div class="hud-top-meta">
+        <span id="hud-view-label" class="hud-meta-chip">V: Split</span>
+        <span id="hud-ping-text" class="hud-meta-chip">BOT</span>
+      </div>
+    </div>
+
+    <div id="boss-bar-wrap" class="boss-bar-wrap hidden">
+      <span id="boss-phase-text" class="boss-phase-label">ARCHIVIST PRIME · PHASE 1/3</span>
+      <div class="boss-bar-track"><div id="boss-hp-fill" class="boss-bar-fill"></div></div>
+    </div>
+
+    <div id="center-banner" class="center-banner hidden"></div>
+    <div id="hud-toast" class="hud-toast hidden"></div>
+
+    <div id="dialogue-box" class="dialogue-box hidden">
+      <span id="dialogue-speaker" class="dialogue-speaker role-guide">Page-7</span>
+      <p id="dialogue-text" class="dialogue-text"></p>
+    </div>
+
+    <div class="hud-bottom-grid">
+      <div class="hud-side left">
+        <div class="hud-side-top">
+          <span id="hud-left-name" class="hud-char-name amber">STITCH</span>
+          <div id="hud-left-hp" class="hp-row"></div>
+        </div>
+        <div id="hud-left-ability" class="hud-ability-name">Chrono-Thread Beam</div>
+        <div id="hud-left-prompts" class="hud-prompts"></div>
+      </div>
+
+      <div class="hud-side right">
+        <div class="hud-side-top">
+          <span id="hud-right-name" class="hud-char-name cyan">SPARK</span>
+          <div id="hud-right-hp" class="hp-row"></div>
+        </div>
+        <div id="hud-right-ability" class="hud-ability-name">Kinetic Grapple &amp; Hammer</div>
+        <div id="hud-right-prompts" class="hud-prompts"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./dist/bundle.js"></script>
+</body>
+</html>

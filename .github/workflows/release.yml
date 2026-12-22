@@ -1,0 +1,88 @@
+name: Build & Release PC Desktop Executables
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows (.exe Portable + Setup)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run automated simulation & networking tests
+        run: npm test
+
+      - name: Build Windows executables
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run dist:win
+
+      - name: Publish Windows Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: false
+          name: Stitch & Spark - Rift for Two (${{ github.ref_name }})
+          body: |
+            ## Stitch & Spark: Rift for Two — PC Standalone Release
+
+            A 3D online split-screen co-op action-platformer inspired by *It Takes Two* and *Split Fiction*, with full **Xbox**, **PlayStation DualShock/DualSense**, and **Keyboard + Mouse** support.
+
+            ### Downloads
+            - **Windows Portable (no install needed):** `Stitch-and-Spark-1.0.0-Portable.exe`
+            - **Windows Installer:** `Stitch-and-Spark-Setup-1.0.0.exe`
+            - **Linux / Steam Deck:** `Stitch-and-Spark-1.0.0.AppImage`
+
+            ### How to Play Online Co-op (One Player Hosts)
+            1. Both players download and launch the `.exe`.
+            2. **Host** clicks **Host Online Co-op** — share the **6-letter Room Code** (works over the internet with zero port-forwarding!) or the **Direct LAN/VPN IP:Port**.
+            3. **Friend** clicks **Join Friend's Game**, enters the Room Code (or IP:Port), picks **Stitch** or **Spark**, and the host clicks **Launch Adventure**!
+            4. Press **View / Create / V** anytime to toggle between **It Takes Two Split-Screen** and **Full-Screen View**.
+          files: |
+            dist/*.exe
+
+  build-linux:
+    name: Linux / Steam Deck (.AppImage)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run automated simulation & networking tests
+        run: npm test
+
+      - name: Build Linux AppImage
+        run: npm run dist:linux
+
+      - name: Publish Linux Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.AppImage
