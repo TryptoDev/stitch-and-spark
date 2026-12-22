@@ -1,8 +1,8 @@
 {
   "name": "stitch-and-spark",
   "productName": "Stitch and Spark - Rift for Two",
-  "version": "1.0.0",
-  "description": "A standalone PC 3D online split-screen co-op action-platformer inspired by It Takes Two and Split Fiction, with full Xbox/PlayStation controller support.",
+  "version": "2.0.0",
+  "description": "Director's Cut 3D online split-screen co-op action-platformer with 5-Act campaign, 14 3D cutscenes, Side Rifts, minigames, and 50-tier Infinite Loom expeditions.",
   "author": "TryptoDev",
   "license": "MIT",
   "main": "electron/main.js",

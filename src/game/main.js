@@ -1,77 +1,89 @@
 import * as THREE from 'three';
-import { CHAPTERS, DIALOGUE_LINES, PHYSICS, SCALE_MODES, createEmptyInput } from './constants.js';
+import { CHAPTERS, SIDE_RIFTS, MINIGAMES, PHYSICS, SCALE_MODES, getChapterMeta, createEmptyInput } from './constants.js';
 import { InputManager } from './input.js';
 import { AudioManager } from './audio.js';
 import { PhysicsWorld } from './physics.js';
 import { NetworkManager } from './network.js';
+import { SaveManager } from './save.js';
 import { createTextureLibrary } from './textures.js';
+import { setupIBL, SplitScreenPostProcessor, buildBiomeEnvironment, createArchitecturalColliderMesh } from './environment.js';
 import {
-  buildStitchRig,
-  buildSparkRig,
-  animateCharacterRig,
-  buildPage7Guide,
-  buildArchivistBoss,
-  ParticleSystem,
+  buildStitchRig, buildSparkRig, animateCharacterRig,
+  buildPage7Guide, buildBossRig, buildEchoCloneMesh, buildLanternProp,
+  ParticleSystem, TetherBeamRenderer,
 } from './characters.js';
+import { CutsceneDirector } from './cutscenes/director.js';
+import { MEMORY_ECHOES } from './cutscenes/story_scripts.js';
 import { processAbilities } from './abilities.js';
-import { loadChapter } from './levels/index.js';
+import { loadContent } from './levels/index.js';
 import { UIController } from './ui.js';
 
 class GameApp {
   constructor() {
     this.canvas = document.getElementById('game-canvas');
     this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setScissorTest(true);
+    this.renderer.toneMappingExposure = 0.94;
 
     this.scene = new THREE.Scene();
+    this.iblHandle = setupIBL(this.renderer, this.scene);
+    this.postFx = new SplitScreenPostProcessor(this.renderer, this.scene);
     this.textures = createTextureLibrary();
-    this.particles = new ParticleSystem(this.scene, 260);
+    this.particles = new ParticleSystem(this.scene, 320);
+    this.tethers = new TetherBeamRenderer(this.scene);
     this.physics = new PhysicsWorld();
     this.audio = new AudioManager();
+    this.saves = new SaveManager();
 
-    this.camLeft = new THREE.PerspectiveCamera(60, 1, 0.2, 220);
-    this.camRight = new THREE.PerspectiveCamera(60, 1, 0.2, 220);
+    this.camLeft = new THREE.PerspectiveCamera(60, 1, 0.2, 260);
+    this.camRight = new THREE.PerspectiveCamera(60, 1, 0.2, 260);
 
     this.worldGroup = new THREE.Group();
     this.scene.add(this.worldGroup);
+    this.biomeEnv = null;
+
     this.colliderMeshes = new Map();
-    this.dynamicVisuals = {
+    this.propMeshes = new Map();
+    this.dyn = {
       stasisRing: null,
       portal: null,
       grappleHooks: [],
       pads: [],
+      shrines: [],
+      sidePortals: [],
+      gravityMeshes: [],
+      sporeMeshes: [],
       wallGears: [],
       foundryRings: [],
-      magRail: null,
       bossRig: null,
       shockwaveMeshes: [],
       orbMeshes: [],
       meteorMeshes: [],
-      stitchBeam: null,
-      sparkBeam: null,
       pingRing: null,
       pingTimer: 0,
     };
 
-    // Characters & Guide
-    this.stitchRig = buildStitchRig(this.textures);
-    this.sparkRig = buildSparkRig(this.textures);
+    // Characters & Companions
+    this.stitchRig = buildStitchRig(this.textures, 'default');
+    this.sparkRig = buildSparkRig(this.textures, 'default');
     this.guideRig = buildPage7Guide(this.textures);
-    this.scene.add(this.stitchRig.root);
-    this.scene.add(this.sparkRig.root);
-    this.scene.add(this.guideRig.group);
+    this.echoMesh = buildEchoCloneMesh(this.textures);
+    this.lanternMesh = buildLanternProp(this.textures);
+    this.echoMesh.visible = false;
+    this.lanternMesh.visible = false;
+    this.scene.add(this.stitchRig.root, this.sparkRig.root, this.guideRig.group, this.echoMesh, this.lanternMesh);
 
-    // Session state
+    // State
     this.mode = 'solo-practice';
     this.localRole = 'stitch';
-    this.selectedChapterId = 'ch1';
-    this.activeChapter = null;
-    this.activeChapterMeta = CHAPTERS[0];
+    this.hubSelection = { kind: 'chapter', id: 'ch1', tier: 1, seed: 'LOOM-1' };
+    this.currentContent = { kind: 'chapter', id: 'ch1', tier: 1, seed: 'LOOM-1' };
+    this.activeLabel = 'Ch. 1 · Attic';
+    this.activeLevel = null;
+    this.returnAfterSide = null;
+    this.pendingAfterCutscene = null;
     this.splitScreen = true;
     this.inGameplay = false;
     this.paused = false;
@@ -82,11 +94,22 @@ class GameApp {
     this.dialogueTimeouts = [];
     this.syncAccum = 0;
     this.simAccum = 0;
+    this.saveAccum = 0;
     this.lastFrameTime = performance.now();
     this.botPingTarget = null;
     this.botPingTimer = 0;
+    this.lobbyStatus = 'Ready to play solo, local co-op, or online with a friend';
 
-    // Input & Network & UI
+    this.cutscene = new CutsceneDirector({
+      onShotStart: (shot) => {
+        if (shot.sfx) this.audio.play(shot.sfx);
+      },
+      onVoiceBlip: (role) => {
+        this.audio.playVoiceBlip(role);
+      },
+      onComplete: (csId, skipped) => this._onCutsceneComplete(csId, skipped),
+    });
+
     this.input = new InputManager(this.canvas, {
       sensitivity: this._loadFloat('ss_cam_sens', 1.0),
       invertY: localStorage.getItem('ss_invert_y') === '1',
@@ -96,10 +119,7 @@ class GameApp {
     });
 
     this.net = new NetworkManager({
-      onStatus: (text) => {
-        this.lobbyStatus = text;
-        this._refreshLobbyUI();
-      },
+      onStatus: (text) => { this.lobbyStatus = text; this._refreshLobbyUI(); },
       onPartnerConnected: () => {
         this.ui.showToast('Co-op partner connected!');
         this.audio.play('checkpoint');
@@ -113,30 +133,31 @@ class GameApp {
       onMessage: (msg) => this._handleNetMessage(msg),
     });
 
-    this.lobbyStatus = 'Ready to host or join';
-
     this.ui = new UIController({
-      onHostOnline: () => this.hostOnline(),
-      onOpenJoin: () => {
-        this.ui.setJoinError('');
-        this.ui.setScreen('join');
+      onSelectSlot: (idx) => {
+        this.saves.selectSlot(idx);
+        this._applySkinAndQuality();
+        this._refreshTitleSave();
+        this._refreshLobbyUI();
       },
+      onHostOnline: () => this.hostOnline(),
+      onOpenJoin: () => { this.ui.setJoinError(''); this.ui.setScreen('join'); },
       onLocalCoop: () => this.openLocalCoopLobby(),
       onSoloPractice: () => this.openSoloLobby(),
       onOpenSettings: (ret) => {
         this.settingsReturnScreen = ret || 'title';
         this.ui.syncSettings({
+          quality: this.saves.getGraphicsQuality(),
           master: this.audio.masterVol,
           music: this.audio.musicVol,
           sfx: this.audio.sfxVol,
           sens: this.input.sensitivity,
           invertY: this.input.invertY,
+          voiceEnabled: this.saves.data.voiceEnabled,
         });
         this.ui.setScreen('settings');
       },
-      onCloseSettings: () => {
-        this.ui.setScreen(this.settingsReturnScreen === 'paused' ? 'paused' : 'title');
-      },
+      onCloseSettings: () => this.ui.setScreen(this.settingsReturnScreen === 'paused' ? 'paused' : 'title'),
       onQuit: () => window.electronAPI?.quitApp?.(),
       onCopyRoomCode: () => this._copyText(this.net.roomCode, 'Room Code copied!'),
       onCopyDirectIp: () => {
@@ -144,17 +165,64 @@ class GameApp {
         const p = this.net.directHostInfo?.port;
         if (a && p) this._copyText(`${a}:${p}`, 'Direct IP copied!');
       },
-      onPickRole: (role) => this._selectLocalRole(role),
-      onSelectChapter: (chId) => {
+      onPickRole: (role) => { this.localRole = role; this._refreshLobbyUI(); this._broadcastLobby(); },
+      onTabChange: (tab) => {
+        if (tab === 'expeditions') this.hubSelection = { ...this.hubSelection, kind: 'expedition' };
+        else if (tab === 'story' && this.hubSelection.kind !== 'chapter') this.hubSelection = { ...this.hubSelection, kind: 'chapter', id: this.saves.getActive().currentChapterId || 'ch1' };
+        else if (tab === 'rifts' && this.hubSelection.kind !== 'rift') this.hubSelection = { ...this.hubSelection, kind: 'rift', id: 'rift1' };
+        else if (tab === 'minigames' && this.hubSelection.kind !== 'minigame') this.hubSelection = { ...this.hubSelection, kind: 'minigame', id: 'mg1' };
+        this._refreshLobbyUI();
+      },
+      onSelectContent: (sel) => {
         if (this.mode === 'online-client') return;
-        this.selectedChapterId = chId;
+        this.hubSelection = { ...this.hubSelection, ...sel };
         this._refreshLobbyUI();
         this._broadcastLobby();
       },
-      onLaunchGame: () => this.launchChapter(this.selectedChapterId, true),
+      onExpeditionConfigChange: (tier, seed) => {
+        this.hubSelection = { ...this.hubSelection, kind: 'expedition', tier, seed };
+      },
+      onRelicClick: (rel) => {
+        const slot = this.saves.getActive();
+        if (slot.unlockedRelics.includes(rel.id)) {
+          this.saves.toggleEquipRelic(rel.id);
+          this.ui.showToast(`${rel.name} toggled`);
+        } else {
+          const res = this.saves.buyRelic(rel.id, rel.cost);
+          this.ui.showToast(res.ok ? `Unlocked ${rel.name}!` : res.reason);
+        }
+        this._applyRelicModifiers();
+        this._refreshLobbyUI();
+      },
+      onSkinClick: (sk) => {
+        const slot = this.saves.getActive();
+        if (slot.unlockedSkins.includes(sk.id)) {
+          this.saves.setSkin('stitch', sk.id);
+          this.saves.setSkin('spark', sk.id);
+          this._applySkinAndQuality();
+          this.ui.showToast(`Equipped ${sk.name}`);
+        } else {
+          const res = this.saves.unlockSkin(sk.id, sk.cost);
+          if (res.ok) {
+            this.saves.setSkin('stitch', sk.id);
+            this.saves.setSkin('spark', sk.id);
+            this._applySkinAndQuality();
+            this.ui.showToast(`Unlocked ${sk.name}!`);
+          } else this.ui.showToast(res.reason);
+        }
+        this._refreshLobbyUI();
+      },
+      onWatchCutscene: (csId) => {
+        this._playCutscene(csId, () => {
+          this.ui.setScreen('lobby');
+          this._refreshLobbyUI();
+        }, true);
+      },
+      onLaunchSelected: () => this._launchFromHub(),
       onLeaveLobby: async () => {
         await this.net.disconnect();
         this.mode = 'solo-practice';
+        this._refreshTitleSave();
         this.ui.setScreen('title');
       },
       onJoinSubmit: (target) => this.joinOnline(target),
@@ -165,19 +233,48 @@ class GameApp {
         this.ui.showToast(this.splitScreen ? 'Split-Screen View ON' : 'Full-Screen View ON');
       },
       onNextChapter: () => {
-        const idx = CHAPTERS.findIndex((c) => c.id === this.selectedChapterId);
-        const next = CHAPTERS[(idx + 1) % CHAPTERS.length];
-        this.launchChapter(next.id, true);
+        const curIdx = CHAPTERS.findIndex((c) => c.id === this.currentContent.id);
+        const next = CHAPTERS[(Math.max(0, curIdx) + 1) % CHAPTERS.length];
+        this.launchContent({ kind: 'chapter', id: next.id }, true, false);
       },
-      onRestartChapter: () => this.launchChapter(this.selectedChapterId, true),
-      onReturnToMenu: async () => {
+      onOpenHub: () => {
         this.inGameplay = false;
         this.paused = false;
         this.input.setGameplayActive(false);
+        this.tethers.hideAll();
+        this._refreshLobbyUI();
+        this.ui.setScreen('lobby');
+      },
+      onRestartLevel: () => this.launchContent(this.currentContent, true, false),
+      onVictoryContinue: () => {
+        if (this.returnAfterSide) {
+          const ret = this.returnAfterSide;
+          this.returnAfterSide = null;
+          this.launchContent(ret, true, false);
+        } else if (this.currentContent.kind === 'chapter') {
+          const meta = getChapterMeta(this.currentContent.id);
+          if (meta.nextChapterId) this.launchContent({ kind: 'chapter', id: meta.nextChapterId }, true, true);
+          else { this._refreshLobbyUI(); this.ui.setScreen('lobby'); }
+        } else {
+          this._refreshLobbyUI();
+          this.ui.setScreen('lobby');
+        }
+      },
+      onReturnToMenu: async () => {
+        this.inGameplay = false;
+        this.paused = false;
+        this.cutscene.stop(true);
+        this.input.setGameplayActive(false);
         this.audio.stopMusic();
+        this.tethers.hideAll();
         await this.net.disconnect();
         this.mode = 'solo-practice';
+        this._refreshTitleSave();
         this.ui.setScreen('title');
+      },
+      onQualityChange: (q) => {
+        this.saves.setGraphicsQuality(q);
+        this._applySkinAndQuality();
       },
       onVolumeChange: (ch, val) => this.audio.setVolume(ch, val),
       onSensChange: (val) => {
@@ -188,44 +285,77 @@ class GameApp {
         this.input.invertY = val;
         try { localStorage.setItem('ss_invert_y', val ? '1' : '0'); } catch (_) {}
       },
+      onVoiceChange: (val) => this.saves.setVoiceEnabled(val),
       onUiSound: (s) => this.audio.play(s),
     });
 
     this.ui.updateControllerBadge(this.input.getDeviceSummary());
     this._setupResize();
-    this._loadPreviewScene('ch1');
+    this._bootstrap();
     this._startLoop();
-
-    // Helpful debug handle for testing & verification
     window.__stitchSparkApp = this;
   }
 
+  async _bootstrap() {
+    await this.saves.init();
+    this._applySkinAndQuality();
+    this._applyRelicModifiers();
+    this._refreshTitleSave();
+    this._loadPreviewScene('ch1');
+  }
+
+  _applySkinAndQuality() {
+    const q = this.saves.getGraphicsQuality();
+    this.postFx.setQuality(q);
+    this.renderer.setPixelRatio(q === 'ultra' ? Math.min(window.devicePixelRatio || 1, 2) : q === 'high' ? 1.25 : 1.0);
+    this.postFx.resize(window.innerWidth, window.innerHeight);
+
+    const slot = this.saves.getActive();
+    const sSkin = slot.selectedSkin?.stitch || 'default';
+    const kSkin = slot.selectedSkin?.spark || 'default';
+    this.scene.remove(this.stitchRig.root, this.sparkRig.root);
+    this.stitchRig = buildStitchRig(this.textures, sSkin);
+    this.sparkRig = buildSparkRig(this.textures, kSkin);
+    this.scene.add(this.stitchRig.root, this.sparkRig.root);
+  }
+
+  _applyRelicModifiers() {
+    const eq = this.saves.getActive().equippedRelics || [];
+    const mods = {
+      gravityMult: eq.includes('grav_stabilizer') ? 0.88 : 1.0,
+      dashCooldownMult: eq.includes('dash_dynamo') ? 0.65 : 1.0,
+      extraAirJumps: eq.includes('feather_boots') ? 1 : 0,
+      bonusMaxHp: eq.includes('vital_weave') ? 2 : 0,
+      reviveSpeedMult: eq.includes('quick_stitch') ? 2.0 : 1.0,
+      speedMult: 1.0,
+      rangeMult: eq.includes('turbo_grapple') ? 1.3 : 1.0,
+      slingshotMult: eq.includes('magnet_amp') ? 1.25 : 1.0,
+      lanternRadiusBonus: eq.includes('lantern_prism') ? 4.0 : 0,
+      stasisBonusSec: eq.includes('chrono_capacitor') ? 4.0 : 0,
+      bossDamageMult: eq.includes('overdrive_lens') ? 1.25 : 1.0,
+      threadMult: eq.includes('thread_harvester') ? 1.35 : 1.0,
+    };
+    this.physics.applyModifiers(mods);
+  }
+
+  _refreshTitleSave() {
+    this.ui.renderSaveStrip(this.saves.data, this.saves.data.activeSlot);
+  }
+
   _loadFloat(k, fallback) {
-    try {
-      const v = localStorage.getItem(k);
-      if (v !== null && Number.isFinite(Number(v))) return Number(v);
-    } catch (_) {}
+    try { const v = localStorage.getItem(k); if (v !== null && Number.isFinite(Number(v))) return Number(v); } catch (_) {}
     return fallback;
   }
 
   async _copyText(text, toast) {
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      this.ui.showToast(toast);
-    } catch (_) {
-      this.ui.showToast(`Code: ${text}`);
-    }
+    try { await navigator.clipboard.writeText(text); this.ui.showToast(toast); } catch (_) { this.ui.showToast(text); }
   }
 
   _toggleFullscreen() {
-    if (window.electronAPI?.isDesktop) {
-      window.electronAPI.toggleFullscreen();
-    } else if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.().catch(() => {});
-    }
+    if (window.electronAPI?.isDesktop) window.electronAPI.toggleFullscreen();
+    else if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+    else document.exitFullscreen?.().catch(() => {});
   }
 
   _setupResize() {
@@ -233,6 +363,7 @@ class GameApp {
       const w = window.innerWidth;
       const h = window.innerHeight;
       this.renderer.setSize(w, h, false);
+      this.postFx.resize(w, h);
     };
     window.addEventListener('resize', resize);
     resize();
@@ -267,7 +398,7 @@ class GameApp {
     await this.net.startLocalOrSolo('local-coop');
     this.mode = 'local-coop';
     this.localRole = 'stitch';
-    this.lobbyStatus = '2 Controllers (or WASD + Arrow Keys) ready on this PC!';
+    this.lobbyStatus = '2 Controllers (or WASD + Arrows) ready on this PC!';
     this.ui.setScreen('lobby');
     this._refreshLobbyUI();
   }
@@ -277,15 +408,9 @@ class GameApp {
     await this.net.startLocalOrSolo('solo-practice');
     this.mode = 'solo-practice';
     this.localRole = 'stitch';
-    this.lobbyStatus = 'Swap anytime with Tab / D-Pad Up. Ping commands your AI partner!';
+    this.lobbyStatus = 'Swap anytime with Tab / D-Pad Up. Play Story, Side Rifts, Minigames & Expeditions!';
     this.ui.setScreen('lobby');
     this._refreshLobbyUI();
-  }
-
-  _selectLocalRole(role) {
-    this.localRole = role;
-    this._refreshLobbyUI();
-    this._broadcastLobby();
   }
 
   _refreshLobbyUI() {
@@ -298,122 +423,103 @@ class GameApp {
       rttMs: this.net.rttMs,
       localRole: this.localRole,
       partnerRole,
-      selectedChapter: this.selectedChapterId,
+      selection: this.hubSelection,
+      saveSlot: this.saves.getActive(),
       partnerConnected: this.net.partnerConnected,
     });
   }
 
   _broadcastLobby() {
     if (this.mode === 'online-host' && this.net.partnerConnected) {
-      this.net.send({
-        type: 'lobby_update',
-        chapterId: this.selectedChapterId,
-        hostRole: this.localRole,
-      });
+      this.net.send({ type: 'lobby_update', selection: this.hubSelection, hostRole: this.localRole });
     }
   }
 
-  _handleNetMessage(msg) {
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'lobby_update' && this.mode === 'online-client') {
-      this.selectedChapterId = msg.chapterId || this.selectedChapterId;
-      this.localRole = msg.hostRole === 'stitch' ? 'spark' : 'stitch';
-      this._refreshLobbyUI();
-    } else if (msg.type === 'start_chapter' && this.mode === 'online-client') {
-      this.selectedChapterId = msg.chapterId || 'ch1';
-      this.launchChapter(this.selectedChapterId, false);
-    } else if (msg.type === 'client_state' && this.mode === 'online-host') {
-      const role = msg.role || (this.localRole === 'stitch' ? 'spark' : 'stitch');
-      const b = this.physics.bodies[role];
-      if (b && msg.body) {
-        b.x = msg.body.x; b.y = msg.body.y; b.z = msg.body.z;
-        b.vx = msg.body.vx; b.vy = msg.body.vy; b.vz = msg.body.vz;
-        b.yaw = msg.body.yaw; b.camYaw = msg.body.camYaw; b.camPitch = msg.body.camPitch;
-        b.scaleMode = msg.body.scaleMode || 'normal';
-        b.animState = msg.body.animState || 'idle';
-        b.grounded = Boolean(msg.body.grounded);
-      }
-      if (msg.actions && this.activeChapter) {
-        processAbilities(
-          this.activeChapter.state,
-          this.physics,
-          { [role]: msg.actions },
-          (evt) => this._handleGameplayFx(evt)
-        );
-      }
-    } else if (msg.type === 'world_state' && this.mode === 'online-client') {
-      const hostRole = this.localRole === 'stitch' ? 'spark' : 'stitch';
-      const hb = this.physics.bodies[hostRole];
-      if (hb && msg.hostBody) {
-        hb.x += (msg.hostBody.x - hb.x) * 0.45;
-        hb.y += (msg.hostBody.y - hb.y) * 0.45;
-        hb.z += (msg.hostBody.z - hb.z) * 0.45;
-        hb.yaw = msg.hostBody.yaw;
-        hb.camYaw = msg.hostBody.camYaw;
-        hb.camPitch = msg.hostBody.camPitch;
-        hb.scaleMode = msg.hostBody.scaleMode || 'normal';
-        hb.animState = msg.hostBody.animState || 'idle';
-        hb.hp = msg.hostBody.hp;
-        hb.downed = msg.hostBody.downed;
-      }
-      if (this.activeChapter && msg.level) {
-        Object.assign(this.activeChapter.state, {
-          objective: msg.level.objective,
-          checkpointZone: msg.level.checkpointZone,
-          completed: msg.level.completed,
-        });
-        if (msg.level.mechanics && this.activeChapter.state.mechanics) {
-          Object.assign(this.activeChapter.state.mechanics, msg.level.mechanics);
-        }
-        if (msg.level.boss && this.activeChapter.state.boss) {
-          Object.assign(this.activeChapter.state.boss, msg.level.boss);
-        }
-        if (msg.level.colliders) {
-          for (const [id, cdata] of Object.entries(msg.level.colliders)) {
-            const c = this.physics.colliders.get(id);
-            if (c) {
-              c.x = cdata.x; c.y = cdata.y; c.z = cdata.z; c.active = cdata.active;
-            }
-          }
-        }
-      }
-      if (msg.level?.completed && this.selectedChapterId === 'ch3') {
-        this._triggerVictory();
-      }
-    } else if (msg.type === 'fx_event') {
-      this._handleGameplayFx(msg.evt, false);
+  _launchFromHub() {
+    if (this.ui.activeTab === 'expeditions') {
+      const tier = Math.max(1, Math.min(50, Number(this.ui.els.expTierInput?.value) || 1));
+      const seed = (this.ui.els.expSeedInput?.value || 'LOOM-1').trim().toUpperCase();
+      this.launchContent({ kind: 'expedition', tier, seed }, true, true);
+    } else {
+      this.launchContent(this.hubSelection, true, true);
     }
   }
 
-  _loadPreviewScene(chapterId) {
-    this.activeChapter = loadChapter(chapterId, this.physics);
-    this.activeChapterMeta = CHAPTERS.find((c) => c.id === chapterId) || CHAPTERS[0];
-    this._rebuildWorldVisuals(this.activeChapter.state);
-  }
-
-  launchChapter(chapterId, notifyPartner = true) {
-    this.selectedChapterId = chapterId;
-    this.activeChapterMeta = CHAPTERS.find((c) => c.id === chapterId) || CHAPTERS[0];
-    this.activeChapter = loadChapter(chapterId, this.physics);
-    this._rebuildWorldVisuals(this.activeChapter.state);
-
-    this.dialogueTimeouts.forEach((id) => clearTimeout(id));
-    this.dialogueTimeouts = [];
-    this.ui.els.dialogueBox?.classList.add('hidden');
-
-    this.inGameplay = true;
+  _playCutscene(cutsceneId, onDone, forceTheater = false) {
+    this.inGameplay = false;
     this.paused = false;
-    this.dialogueQueue = [...(this.activeChapter.state.dialogueQueue || [])];
-    this.activeChapter.state.dialogueQueue = [];
-    this.input.setGameplayActive(true);
-    this.ui.setScreen('playing');
-    this.ui.showCenterBanner(`${this.activeChapterMeta.shortTitle} · ${this.activeChapterMeta.title}`, 2.4);
-    this.audio.startMusic(chapterId);
+    this.input.setGameplayActive(false);
+    this.tethers.hideAll();
+    this.saves.unlockCutscene(cutsceneId);
+    this.pendingAfterCutscene = onDone || null;
+    const cs = this.cutscene.start(cutsceneId, { voiceEnabled: this.saves.data.voiceEnabled });
+    if (cs) {
+      this._rebuildAtmosphereOnly(cs.biome);
+      this.audio.startMusic(cs.biome || 'clockwork');
+      this.ui.setScreen('cutscene');
+    } else {
+      this.pendingAfterCutscene?.();
+      this.pendingAfterCutscene = null;
+    }
+  }
+
+  _onCutsceneComplete() {
+    const fn = this.pendingAfterCutscene;
+    this.pendingAfterCutscene = null;
+    if (fn) fn();
+  }
+
+  _loadPreviewScene(chId) {
+    this._applyRelicModifiers();
+    this.activeLevel = loadContent({ kind: 'chapter', id: chId }, this.physics);
+    this._rebuildWorldVisuals(this.activeLevel.state);
+  }
+
+  launchContent(req, notifyPartner = true, playOpeningCutscene = true) {
+    this.currentContent = { ...req };
+    this._applyRelicModifiers();
+
+    const startPlayNow = () => {
+      this.activeLevel = loadContent(req, this.physics);
+      this._rebuildWorldVisuals(this.activeLevel.state);
+      this.activeLabel = req.kind === 'expedition' ? `Loom T${req.tier} · ${req.seed}`
+        : req.kind === 'rift' ? (SIDE_RIFTS.find((r) => r.id === req.id)?.title || 'Side Rift')
+        : req.kind === 'minigame' ? (MINIGAMES.find((m) => m.id === req.id)?.title || 'Minigame')
+        : getChapterMeta(req.id).shortTitle;
+
+      this.dialogueTimeouts.forEach((id) => clearTimeout(id));
+      this.dialogueTimeouts = [];
+      this.ui.els.dialogueBox?.classList.add('hidden');
+      this.dialogueQueue = [...(this.activeLevel.state.dialogueQueue || [])];
+      this.activeLevel.state.dialogueQueue = [];
+
+      this.inGameplay = true;
+      this.paused = false;
+      this.input.setGameplayActive(true);
+      this.ui.setScreen('playing');
+      this.ui.showCenterBanner(this.activeLabel, 2.2);
+      this.audio.startMusic(req.kind === 'minigame' ? 'minigame' : (this.activeLevel.state.biome || 'clockwork'));
+      this._popNextDialogue();
+    };
 
     if (notifyPartner && this.mode === 'online-host' && this.net.partnerConnected) {
-      this.net.send({ type: 'start_chapter', chapterId });
+      this.net.send({ type: 'start_content', req, playOpeningCutscene });
     }
-    this._popNextDialogue();
+
+    if (playOpeningCutscene && req.kind === 'chapter') {
+      const meta = getChapterMeta(req.id);
+      if (meta.openingCutscene) {
+        this._playCutscene(meta.openingCutscene, startPlayNow);
+        return;
+      }
+    } else if (playOpeningCutscene && req.kind === 'rift') {
+      this._playCutscene('cs_side_rift_intro', startPlayNow);
+      return;
+    } else if (playOpeningCutscene && req.kind === 'expedition') {
+      this._playCutscene('cs_expedition_intro', startPlayNow);
+      return;
+    }
+    startPlayNow();
   }
 
   setPaused(paused) {
@@ -422,191 +528,167 @@ class GameApp {
     this.ui.setScreen(paused ? 'paused' : 'playing');
   }
 
-  _rebuildWorldVisuals(state) {
-    // Clean old meshes
-    while (this.worldGroup.children.length > 0) {
-      this.worldGroup.remove(this.worldGroup.children[0]);
-    }
+  _rebuildAtmosphereOnly(biome) {
+    while (this.worldGroup.children.length > 0) this.worldGroup.remove(this.worldGroup.children[0]);
     this.colliderMeshes.clear();
-    this.dynamicVisuals.grappleHooks = [];
-    this.dynamicVisuals.pads = [];
-    this.dynamicVisuals.wallGears = [];
-    this.dynamicVisuals.foundryRings = [];
-    this.dynamicVisuals.shockwaveMeshes = [];
-    this.dynamicVisuals.orbMeshes = [];
-    this.dynamicVisuals.meteorMeshes = [];
-    this.dynamicVisuals.bossRig = null;
+    this.propMeshes.clear();
+    this.biomeEnv = buildBiomeEnvironment(this.worldGroup, biome || 'clockwork', this.textures);
+    // Simple scenic ground disc for theater cutscenes
+    const floor = new THREE.Mesh(
+      new THREE.CylinderGeometry(18, 19, 1.4, 32),
+      this.textures.createMaterial(biome === 'foundry' ? 'foundry' : biome === 'verdant' ? 'moss' : biome === 'astral' ? 'astral' : biome === 'core' ? 'core' : 'oak')
+    );
+    floor.position.set(0, 0, 0);
+    floor.receiveShadow = true;
+    this.worldGroup.add(floor);
+  }
 
-    // Atmosphere & lighting per chapter
-    if (state.chapterId === 'ch1') {
-      this.scene.background = new THREE.Color('#231B16');
-      this.scene.fog = new THREE.Fog('#231B16', 36, 115);
-      const amb = new THREE.HemisphereLight('#FFD8A6', '#3B281B', 0.95);
-      const key = new THREE.DirectionalLight('#FFE4B8', 1.55);
-      key.position.set(18, 28, 18);
-      key.castShadow = true;
-      key.shadow.mapSize.set(2048, 2048);
-      key.shadow.bias = -0.0008;
-      key.shadow.normalBias = 0.05;
-      key.shadow.camera.left = -40; key.shadow.camera.right = 40;
-      key.shadow.camera.top = 40; key.shadow.camera.bottom = -85;
-      const rim = new THREE.PointLight('#E09F3E', 2.4, 55);
-      rim.position.set(0, 12, -31);
-      this.worldGroup.add(amb, key, rim);
-    } else if (state.chapterId === 'ch2') {
-      this.scene.background = new THREE.Color('#16263A');
-      this.scene.fog = new THREE.Fog('#16263A', 38, 120);
-      const amb = new THREE.HemisphereLight('#B8E5FF', '#1F3147', 1.05);
-      const key = new THREE.DirectionalLight('#F0F8FF', 1.5);
-      key.position.set(-20, 32, 16);
-      key.castShadow = true;
-      key.shadow.mapSize.set(2048, 2048);
-      key.shadow.bias = -0.0008;
-      key.shadow.normalBias = 0.05;
-      const rim = new THREE.PointLight('#0EA5E9', 2.6, 65);
-      rim.position.set(0, 12, -34);
-      this.worldGroup.add(amb, key, rim);
-    } else {
-      this.scene.background = new THREE.Color('#141A22');
-      this.scene.fog = new THREE.Fog('#141A22', 36, 105);
-      const amb = new THREE.HemisphereLight('#F2E3C9', '#243448', 1.15);
-      const keyL = new THREE.DirectionalLight('#F0C070', 1.4);
-      keyL.position.set(-22, 24, 14);
-      const keyR = new THREE.DirectionalLight('#5CC9FF', 1.45);
-      keyR.position.set(22, 24, 14);
-      const bossFill = new THREE.PointLight('#E8F1FF', 1.8, 45);
-      bossFill.position.set(0, 9, -2);
-      this.worldGroup.add(amb, keyL, keyR, bossFill);
-    }
+  _rebuildWorldVisuals(state) {
+    while (this.worldGroup.children.length > 0) this.worldGroup.remove(this.worldGroup.children[0]);
+    this.colliderMeshes.clear();
+    this.propMeshes.clear();
+    this.tethers.hideAll();
+    this.dyn = {
+      stasisRing: null, portal: null, grappleHooks: [], pads: [], shrines: [], sidePortals: [],
+      gravityMeshes: [], sporeMeshes: [], bossRig: null, shockwaveMeshes: [], orbMeshes: [],
+      meteorMeshes: [], pingRing: null, pingTimer: 0,
+    };
 
-    // Build collider geometry directly from physics world
+    // Full PBR GLSL Sky-Dome + Megastructure Vistas + 450 Atmospheric Motes + Lights!
+    this.biomeEnv = buildBiomeEnvironment(this.worldGroup, state.biome || 'clockwork', this.textures);
+
+    // Compound beveled architectural collider meshes
     for (const c of this.physics.colliders.values()) {
-      const mat = this.textures.createMaterial(c.material);
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(c.w, c.h, c.d), mat);
-      mesh.position.set(c.x, c.y, c.z);
-      mesh.receiveShadow = true;
-      mesh.castShadow = c.h > 0.6 && c.w < 10 && c.d < 10;
-      mesh.visible = c.active;
+      if (c.tags.includes('prop_proxy')) continue;
+      const grp = createArchitecturalColliderMesh(c, this.textures);
+      grp.visible = c.active;
+      this.worldGroup.add(grp);
+      this.colliderMeshes.set(c.id, grp);
+    }
+
+    // Dynamic Rigid-Body Prop meshes
+    for (const p of this.physics.props.values()) {
+      const geo = p.kind === 'orb' ? new THREE.SphereGeometry(p.size * 0.5, 18, 16) : new THREE.BoxGeometry(p.size, p.size, p.size);
+      const mat = this.textures.createMaterial(p.material || 'brass');
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(p.x, p.y, p.z);
+      mesh.castShadow = true; mesh.receiveShadow = true;
       this.worldGroup.add(mesh);
-      this.colliderMeshes.set(c.id, mesh);
+      this.propMeshes.set(p.id, { mesh, mat, baseColor: mat.color ? mat.color.clone() : null });
     }
 
-    // Visual pressure pads & checkpoints
+    // Pressure Pads & Triggers
     for (const t of this.physics.triggers.values()) {
-      if (t.tags.includes('pad') || t.tags.includes('breaker') || t.tags.includes('giant')) {
-        const color = t.tags.includes('spark') ? '#0EA5E9' : '#E09F3E';
+      if (t.tags.includes('pad') || t.tags.includes('breaker')) {
+        const col = t.tags.includes('spark') ? '#0EA5E9' : '#E09F3E';
         const disc = new THREE.Mesh(
-          new THREE.CylinderGeometry(t.w * 0.45, t.w * 0.5, 0.22, 20),
-          new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.45, roughness: 0.35 })
+          new THREE.CylinderGeometry(t.w * 0.44, t.w * 0.5, 0.24, 22),
+          new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.6, roughness: 0.3, metalness: 0.5 })
         );
-        disc.position.set(t.x, t.y - 0.1, t.z);
+        disc.position.set(t.x, t.y - 0.55, t.z);
         this.worldGroup.add(disc);
-        this.dynamicVisuals.pads.push({ id: t.id, mesh: disc, mat: disc.material, baseColor: color });
+        this.dyn.pads.push({ id: t.id, mesh: disc, mat: disc.material });
       }
     }
 
-    // Portal gate
-    if (state.portalPos) {
-      const pGroup = new THREE.Group();
-      const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(2.35, 0.24, 12, 32),
-        new THREE.MeshStandardMaterial({ color: '#E8C66D', emissive: '#E09F3E', emissiveIntensity: 1.0 })
-      );
-      const inner = new THREE.Mesh(
-        new THREE.CircleGeometry(2.15, 28),
-        new THREE.MeshBasicMaterial({ color: '#67D3FF', transparent: true, opacity: 0.36, side: THREE.DoubleSide })
-      );
-      pGroup.add(ring, inner);
-      pGroup.position.set(state.portalPos.x, state.portalPos.y, state.portalPos.z);
-      this.worldGroup.add(pGroup);
-      this.dynamicVisuals.portal = pGroup;
-    }
+    const pz = state.puzzle;
+    if (pz) {
+      // Grapple Hooks
+      pz.grappleHooks.forEach(() => {
+        const hm = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.62, 0),
+          new THREE.MeshStandardMaterial({ color: '#67D3FF', emissive: '#0EA5E9', emissiveIntensity: 2.0 })
+        );
+        this.worldGroup.add(hm);
+        this.dyn.grappleHooks.push(hm);
+      });
 
-    // Chapter environmental props
-    (state.props || []).forEach((prop) => {
-      if (prop.kind === 'wall_gear') {
-        const g = new THREE.Mesh(
-          new THREE.TorusGeometry(prop.r, 0.55, 8, 16),
-          this.textures.createMaterial('brass')
+      // Memory Shrines
+      pz.shrines.forEach((sh) => {
+        const prism = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.7, 0),
+          new THREE.MeshStandardMaterial({ color: '#FFE39E', emissive: '#E09F3E', emissiveIntensity: 2.0 })
         );
-        g.position.set(prop.x, prop.y, prop.z);
-        g.rotation.y = Math.PI / 2;
-        this.worldGroup.add(g);
-        this.dynamicVisuals.wallGears.push(g);
-      } else if (prop.kind === 'spool_tower') {
-        const s = new THREE.Mesh(
-          new THREE.CylinderGeometry(1.4, 1.4, 5.2, 16),
-          this.textures.createMaterial('oak')
-        );
-        s.position.set(prop.x, prop.y, prop.z);
-        this.worldGroup.add(s);
-      } else if (prop.kind === 'foundry_ring') {
-        const r = new THREE.Mesh(
-          new THREE.TorusGeometry(prop.r, 0.35, 10, 32),
-          new THREE.MeshStandardMaterial({ color: '#0EA5E9', emissive: '#0EA5E9', emissiveIntensity: 0.85 })
-        );
-        r.position.set(prop.x, prop.y, prop.z);
-        this.worldGroup.add(r);
-        this.dynamicVisuals.foundryRings.push(r);
-      } else if (prop.kind === 'mag_rail') {
-        const rail = new THREE.Mesh(
-          new THREE.BoxGeometry(prop.w, 0.25, 0.5),
-          new THREE.MeshStandardMaterial({ color: '#0EA5E9', emissive: '#0EA5E9', emissiveIntensity: 0.9 })
-        );
-        rail.position.set(prop.x, prop.y, prop.z);
-        this.worldGroup.add(rail);
-      }
-    });
+        prism.position.set(sh.x, sh.y, sh.z);
+        this.worldGroup.add(prism);
+        this.dyn.shrines.push({ id: sh.id, mesh: prism, ref: sh });
+      });
 
-    // Chapter 1 grapple hook anchors & golden stasis ring
-    if (state.chapterId === 'ch1') {
-      const hooks = state.mechanics.grappleHooks || [];
-      hooks.forEach(() => {
-        const hMesh = new THREE.Mesh(
-          new THREE.OctahedronGeometry(0.55, 0),
-          new THREE.MeshStandardMaterial({ color: '#67D3FF', emissive: '#0EA5E9', emissiveIntensity: 1.8 })
+      // Side Rift & Minigame Portals
+      pz.sidePortals.forEach((sp) => {
+        const pCol = sp.kind === 'rift' ? '#4CE0B3' : '#67D3FF';
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(1.75, 0.18, 12, 28),
+          new THREE.MeshStandardMaterial({ color: pCol, emissive: pCol, emissiveIntensity: 1.9 })
         );
-        this.worldGroup.add(hMesh);
-        this.dynamicVisuals.grappleHooks.push(hMesh);
+        ring.position.set(sp.x, sp.y, sp.z);
+        this.worldGroup.add(ring);
+        this.dyn.sidePortals.push({ mesh: ring, ref: sp });
+      });
+
+      // Spore Sockets
+      pz.sporeSockets.forEach((ss) => {
+        const cap = new THREE.Mesh(
+          new THREE.SphereGeometry(1.3, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55),
+          new THREE.MeshStandardMaterial({ color: '#4CE0B3', emissive: '#22B888', emissiveIntensity: 0.9, roughness: 0.4 })
+        );
+        cap.position.set(ss.x, ss.y + 0.3, ss.z);
+        this.worldGroup.add(cap);
+        this.dyn.sporeMeshes.push({ mesh: cap, ref: ss });
+      });
+
+      // Gravity Wells
+      pz.gravityWells.forEach((gz) => {
+        const cyl = new THREE.Mesh(
+          new THREE.CylinderGeometry(gz.radius * 0.9, gz.radius * 0.9, gz.height, 24, 1, true),
+          new THREE.MeshBasicMaterial({ color: '#67D3FF', transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false })
+        );
+        cyl.position.set(gz.x, gz.y + gz.height * 0.5, gz.z);
+        this.worldGroup.add(cyl);
+        this.dyn.gravityMeshes.push({ mesh: cyl, ref: gz });
       });
     }
 
-    // Stasis highlight ring
-    this.dynamicVisuals.stasisRing = new THREE.Mesh(
-      new THREE.TorusGeometry(3.4, 0.14, 10, 32),
-      new THREE.MeshBasicMaterial({ color: '#F5C469', transparent: true, opacity: 0.85 })
-    );
-    this.dynamicVisuals.stasisRing.visible = false;
-    this.worldGroup.add(this.dynamicVisuals.stasisRing);
+    // Exit Portal
+    if (state.portalPos) {
+      const grp = new THREE.Group();
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(2.6, 0.28, 14, 36),
+        new THREE.MeshStandardMaterial({ color: '#F5C469', emissive: '#E09F3E', emissiveIntensity: 1.6 })
+      );
+      const inner = new THREE.Mesh(
+        new THREE.CircleGeometry(2.35, 32),
+        new THREE.MeshBasicMaterial({ color: '#67D3FF', transparent: true, opacity: 0.42, side: THREE.DoubleSide })
+      );
+      grp.add(ring, inner);
+      grp.position.set(state.portalPos.x, state.portalPos.y, state.portalPos.z);
+      this.worldGroup.add(grp);
+      this.dyn.portal = grp;
+    }
 
-    // Ping marker ring
-    this.dynamicVisuals.pingRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.6, 1.0, 24),
+    // Boss Rig (all 5 unique bosses!)
+    if (state.boss) {
+      const rig = buildBossRig(state.boss.kind || 'archivist_prime', this.textures);
+      rig.root.position.set(state.boss.x, state.boss.y, state.boss.z);
+      this.worldGroup.add(rig.root);
+      this.dyn.bossRig = rig;
+    }
+
+    // Stasis Highlight & Ping Ring
+    this.dyn.stasisRing = new THREE.Mesh(
+      new THREE.TorusGeometry(3.5, 0.16, 10, 32),
+      new THREE.MeshBasicMaterial({ color: '#F5C469', transparent: true, opacity: 0.9 })
+    );
+    this.dyn.stasisRing.visible = false;
+    this.worldGroup.add(this.dyn.stasisRing);
+
+    this.dyn.pingRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.6, 1.05, 24),
       new THREE.MeshBasicMaterial({ color: '#E8C66D', side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
     );
-    this.dynamicVisuals.pingRing.rotation.x = -Math.PI / 2;
-    this.dynamicVisuals.pingRing.visible = false;
-    this.worldGroup.add(this.dynamicVisuals.pingRing);
-
-    // Chapter 3 Boss Arena visuals
-    if (state.chapterId === 'ch3') {
-      const bossRig = buildArchivistBoss(this.textures);
-      bossRig.root.position.set(state.boss.x, state.boss.y, state.boss.z);
-      this.worldGroup.add(bossRig.root);
-      this.dynamicVisuals.bossRig = bossRig;
-
-      this.dynamicVisuals.stitchBeam = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.14, 0.14, 1, 8),
-        new THREE.MeshBasicMaterial({ color: '#F5C469', transparent: true, opacity: 0.85 })
-      );
-      this.dynamicVisuals.sparkBeam = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.14, 0.14, 1, 8),
-        new THREE.MeshBasicMaterial({ color: '#67D3FF', transparent: true, opacity: 0.85 })
-      );
-      this.dynamicVisuals.stitchBeam.visible = false;
-      this.dynamicVisuals.sparkBeam.visible = false;
-      this.worldGroup.add(this.dynamicVisuals.stitchBeam, this.dynamicVisuals.sparkBeam);
-    }
+    this.dyn.pingRing.rotation.x = -Math.PI / 2;
+    this.dyn.pingRing.visible = false;
+    this.worldGroup.add(this.dyn.pingRing);
   }
 
   _handleGameplayFx(evt, broadcast = true) {
@@ -618,12 +700,10 @@ class GameApp {
       case 'stasis_lock':
         this.audio.play('stasisLock');
         this.input.rumble(0, 120, 0.2, 0.35);
-        this.particles.emit(evt.to.x, evt.to.y, evt.to.z, '#F5C469', 16, 6, 0.65, -2);
-        this.ui.showToast(`Stasis Locked: ${evt.label || 'Mechanism'}`);
+        this.particles.emit(evt.to.x, evt.to.y, evt.to.z, '#F5C469', 18, 6, 0.65, -2);
+        this.ui.showToast(`Stasis: ${evt.label || 'Locked'}`);
         break;
-      case 'stasis_release':
-        this.audio.play('stasisRelease');
-        break;
+      case 'stasis_release': this.audio.play('stasisRelease'); break;
       case 'grapple':
         this.audio.play('grappleZip');
         this.input.rumble(this.mode === 'local-coop' ? 1 : 0, 130, 0.3, 0.4);
@@ -632,44 +712,52 @@ class GameApp {
       case 'hammer_slam':
         this.audio.play('hammerSlam');
         this.input.rumble(0, 220, 0.45, 0.85);
-        this.particles.emit(evt.pos.x, evt.pos.y + 0.3, evt.pos.z, '#67D3FF', 18, 9, 0.55, -12);
+        this.physics.bodies.stitch.cameraShake = 0.35;
+        this.physics.bodies.spark.cameraShake = 0.45;
+        this.particles.emit(evt.pos.x, evt.pos.y + 0.3, evt.pos.z, '#67D3FF', 20, 9, 0.55, -12);
         break;
       case 'smash':
         this.audio.play('bossHit');
-        this.input.rumble(0, 240, 0.5, 0.9);
         this.particles.emit(evt.pos.x, evt.pos.y, evt.pos.z, evt.color || '#E09F3E', 24, 10, 0.75, -14);
         break;
-      case 'bridge_extend':
       case 'winch_raise':
+      case 'bridge_extend':
         this.audio.play('checkpoint');
-        this.particles.emit(evt.pos.x, evt.pos.y + 1, evt.pos.z, '#E8C66D', 18, 7, 0.7, -4);
         this.ui.showToast('Pathway Unlocked!');
         break;
-      case 'size_giant':
-        this.audio.play('sizeGiant');
-        this.input.rumble(0, 180, 0.35, 0.65);
-        this.particles.emit(evt.pos.x, evt.pos.y + 1, evt.pos.z, '#E09F3E', 14, 7, 0.55, -6);
-        break;
-      case 'size_tiny':
-        this.audio.play('sizeTiny');
-        this.particles.emit(evt.pos.x, evt.pos.y + 0.6, evt.pos.z, '#F5C469', 12, 5, 0.5, -2);
-        break;
+      case 'size_giant': this.audio.play('sizeGiant'); this.particles.emit(evt.pos.x, evt.pos.y + 1, evt.pos.z, '#E09F3E', 14, 7, 0.55, -6); break;
+      case 'size_tiny': this.audio.play('sizeTiny'); this.particles.emit(evt.pos.x, evt.pos.y + 0.6, evt.pos.z, '#F5C469', 12, 5, 0.5, -2); break;
       case 'magnet_pull':
-      case 'magnet_push':
-        this.audio.play('magnetPulse');
-        this.particles.emit(evt.to.x, evt.to.y, evt.to.z, '#0EA5E9', 14, 6, 0.55, -1);
+      case 'magnet_push': this.audio.play('magnetPulse'); this.particles.emit(evt.to.x, evt.to.y, evt.to.z, '#0EA5E9', 14, 6, 0.55, -1); break;
+      case 'slingshot': this.audio.play('slingshot'); this.particles.emit(evt.to.x, evt.to.y + 1, evt.to.z, '#67D3FF', 22, 11, 0.6, -5); this.ui.showToast('MAGNETIC SLINGSHOT!'); break;
+      case 'lantern_toggle':
+      case 'lantern_deploy': this.audio.play('lantern'); this.particles.emit(evt.pos.x, evt.pos.y, evt.pos.z, '#FFE39E', 16, 5, 0.7, -1); break;
+      case 'blink': this.audio.play('blink'); this.particles.emit(evt.pos.x, evt.pos.y + 1, evt.pos.z, '#4CE0B3', 16, 6, 0.4, -1); break;
+      case 'spore_sprout': this.audio.play('spore'); this.particles.emit(evt.to.x, evt.to.y + 0.6, evt.to.z, '#4CE0B3', 18, 7, 0.65, -3); this.ui.showToast('Spore Trampoline Ready!'); break;
+      case 'echo_spawn':
+      case 'echo_swap': this.audio.play('echo'); this.particles.emit(evt.pos.x, evt.pos.y + 1, evt.pos.z, '#F5C469', 16, 5, 0.55, -2); break;
+      case 'grav_pulse': this.audio.play('gravPulse'); this.particles.emit(evt.pos.x, evt.pos.y + 1, evt.pos.z, '#7CC6FF', 14, 6, 0.55, -1); break;
+      case 'memory_collected': {
+        this.audio.play('memory');
+        this.saves.collectMemory(evt.memoryId);
+        const mem = MEMORY_ECHOES.find((m) => m.id === evt.memoryId);
+        this.ui.showCenterBanner(`Memory Echo Found: ${mem?.title || evt.memoryId} (+35 Threads)`, 3.2);
+        this.particles.emit(evt.pos.x, evt.pos.y, evt.pos.z, '#FFE39E', 28, 9, 1.0, -3);
         break;
-      case 'slingshot':
-        this.audio.play('slingshot');
-        this.input.rumble(0, 200, 0.4, 0.8);
-        this.particles.emit(evt.to.x, evt.to.y + 1, evt.to.z, '#67D3FF', 20, 11, 0.6, -5);
-        this.ui.showToast('MAGNETIC SLINGSHOT!');
+      }
+      case 'side_portal': {
+        this.returnAfterSide = { ...this.currentContent };
+        this.ui.showCenterBanner(`Entering ${evt.portal.label}...`, 1.8);
+        setTimeout(() => {
+          this.launchContent({ kind: evt.portal.kind, id: evt.portal.targetId }, true, true);
+        }, 700);
         break;
+      }
       case 'ping':
         this.audio.play('pingChime');
-        this.dynamicVisuals.pingRing.position.set(evt.pos.x, evt.pos.y - 1.1, evt.pos.z);
-        this.dynamicVisuals.pingRing.visible = true;
-        this.dynamicVisuals.pingTimer = 2.6;
+        this.dyn.pingRing.position.set(evt.pos.x, Math.max(0.2, evt.pos.y - 1.1), evt.pos.z);
+        this.dyn.pingRing.visible = true;
+        this.dyn.pingTimer = 2.6;
         this.botPingTarget = { x: evt.pos.x, z: evt.pos.z };
         this.botPingTimer = 4.0;
         break;
@@ -683,101 +771,166 @@ class GameApp {
         this.particles.emit(evt.pos.x, evt.pos.y, evt.pos.z, '#34B48C', 22, 8, 0.8, -4);
         this.ui.showToast('Co-op Revive!');
         break;
-      case 'boss_laser':
-        this.audio.play('bossLaser');
-        break;
+      case 'boss_laser': this.audio.play('bossLaser'); break;
       case 'boss_hit':
       case 'orb_reflect':
       case 'breaker_bolt':
         this.audio.play('bossHit');
-        this.input.rumble(0, 180, 0.4, 0.75);
-        this.particles.emit(evt.to ? evt.to.x : evt.pos.x, evt.to ? evt.to.y : evt.pos.y, evt.to ? evt.to.z : evt.pos.z, '#67D3FF', 18, 9, 0.6, -6);
+        this.physics.bodies.stitch.cameraShake = 0.28;
+        this.physics.bodies.spark.cameraShake = 0.36;
+        this.particles.emit(evt.to ? evt.to.x : evt.pos.x, evt.to ? evt.to.y : evt.pos.y, evt.to ? evt.to.z : evt.pos.z, '#67D3FF', 20, 9, 0.6, -6);
         break;
-      case 'boss_exposed':
-        this.audio.play('phaseShift');
-        this.ui.showCenterBanner(evt.text || 'CORE EXPOSED!', 2.0);
-        break;
-      case 'player_hit':
-        this.audio.play('heartDown');
-        this.input.rumble(0, 220, 0.6, 0.9);
-        break;
-      case 'victory':
-        this.audio.play('victory');
-        this.particles.emit(evt.pos.x, evt.pos.y, evt.pos.z, '#F5C469', 48, 14, 1.8, -8, 1.6);
-        this.particles.emit(evt.pos.x, evt.pos.y, evt.pos.z, '#67D3FF', 48, 14, 1.8, -8, 1.6);
-        this._triggerVictory();
-        break;
-      default:
-        break;
+      case 'player_hit': this.audio.play('heartDown'); this.input.rumble(0, 220, 0.6, 0.9); break;
+      case 'victory': this.audio.play('victory'); break;
+      default: break;
     }
   }
 
-  _triggerVictory() {
+  _handleLevelCompletion() {
+    const req = this.currentContent;
+    const state = this.activeLevel.state;
+    const threadMult = this.physics.modifiers?.threadMult || 1;
     this.inGameplay = false;
     this.input.setGameplayActive(false);
-    this.ui.showVictory({
-      elapsedSec: this.totalRunTime,
-      revives: this.totalRevives,
-      mode: this.mode,
-    });
+    this.tethers.hideAll();
+
+    if (req.kind === 'chapter') {
+      const meta = getChapterMeta(req.id);
+      const earned = Math.round(70 * threadMult);
+      this.saves.completeChapter(req.id, meta.nextChapterId, earned);
+      const showSummary = () => {
+        this.ui.showVictory({
+          eyebrow: `${meta.shortTitle} Complete`,
+          title: meta.title,
+          subtitle: meta.nextChapterId ? 'Next chapter unlocked and saved!' : 'Story Campaign complete — Infinite Loom awaits!',
+          stats: [
+            { val: `+${earned}`, lbl: 'Loom Threads' },
+            { val: `${this.saves.getActive().completedChapters.length}/10`, lbl: 'Chapters Cleared' },
+            { val: `${this.saves.getActive().memoriesFound.length}/20`, lbl: 'Memories Found' },
+            { val: `${this.totalRevives}`, lbl: 'Co-op Revives' },
+          ],
+        });
+      };
+      if (meta.closingCutscene) this._playCutscene(meta.closingCutscene, showSummary);
+      else showSummary();
+    } else if (req.kind === 'rift') {
+      const r = SIDE_RIFTS.find((x) => x.id === req.id);
+      const earned = Math.round((r?.rewardThreads || 80) * threadMult);
+      this.saves.completeSideRift(req.id, earned);
+      this.ui.showVictory({
+        eyebrow: 'Side Rift Cleared',
+        title: r?.title || 'Side Rift',
+        subtitle: this.returnAfterSide ? 'Ready to resume your Story Chapter!' : 'Bonus Loom Threads banked!',
+        stats: [
+          { val: `+${earned}`, lbl: 'Loom Threads' },
+          { val: `${this.saves.getActive().completedSideRifts.length}/4`, lbl: 'Rifts Cleared' },
+        ],
+      });
+    } else if (req.kind === 'minigame') {
+      const win = state.minigame?.winnerRole || 'draw';
+      this.saves.recordMinigameWin(win, 40);
+      const score = this.saves.getActive().rivalryScore;
+      this.ui.showVictory({
+        eyebrow: 'Minigame Showdown',
+        title: win === 'draw' ? 'Tie Match!' : `${win.toUpperCase()} Wins!`,
+        subtitle: `Rivalry Standings — Stitch ${score.stitch} : ${score.spark} Spark`,
+        stats: [
+          { val: `${state.minigame?.scores.stitch ?? 0}`, lbl: 'Stitch Score' },
+          { val: `${state.minigame?.scores.spark ?? 0}`, lbl: 'Spark Score' },
+        ],
+      });
+    } else if (req.kind === 'expedition') {
+      const earned = Math.round((state.expedition?.rewardThreads || 90) * threadMult);
+      const res = this.saves.completeExpedition(req.tier, earned);
+      this.ui.showVictory({
+        eyebrow: `Infinite Loom Tier ${req.tier} Cleared`,
+        title: state.expedition?.rankName || 'Expedition Complete',
+        subtitle: `Unlocked Tier ${res.nextTier}! Spend Loom Threads in the Relic Workshop.`,
+        stats: [
+          { val: `+${earned}`, lbl: 'Loom Threads' },
+          { val: `T${res.highestCleared}/50`, lbl: 'Best Tier' },
+        ],
+      });
+    }
+  }
+
+  _handleNetMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'lobby_update' && this.mode === 'online-client') {
+      this.hubSelection = msg.selection || this.hubSelection;
+      this.localRole = msg.hostRole === 'stitch' ? 'spark' : 'stitch';
+      this._refreshLobbyUI();
+    } else if (msg.type === 'start_content' && this.mode === 'online-client') {
+      this.launchContent(msg.req, false, msg.playOpeningCutscene);
+    } else if (msg.type === 'client_state' && this.mode === 'online-host') {
+      const role = msg.role || (this.localRole === 'stitch' ? 'spark' : 'stitch');
+      const b = this.physics.bodies[role];
+      if (b && msg.body) Object.assign(b, msg.body);
+      if (msg.actions && this.activeLevel) {
+        processAbilities(this.activeLevel.state, this.physics, { [role]: msg.actions }, (evt) => this._handleGameplayFx(evt));
+      }
+    } else if (msg.type === 'world_state' && this.mode === 'online-client') {
+      const hostRole = this.localRole === 'stitch' ? 'spark' : 'stitch';
+      const hb = this.physics.bodies[hostRole];
+      if (hb && msg.hostBody) {
+        hb.x += (msg.hostBody.x - hb.x) * 0.45;
+        hb.y += (msg.hostBody.y - hb.y) * 0.45;
+        hb.z += (msg.hostBody.z - hb.z) * 0.45;
+        Object.assign(hb, { yaw: msg.hostBody.yaw, camYaw: msg.hostBody.camYaw, camPitch: msg.hostBody.camPitch, scaleMode: msg.hostBody.scaleMode, animState: msg.hostBody.animState, hp: msg.hostBody.hp, downed: msg.hostBody.downed });
+      }
+      if (this.activeLevel && msg.level) {
+        Object.assign(this.activeLevel.state, { objective: msg.level.objective, checkpointZone: msg.level.checkpointZone });
+        if (msg.level.boss && this.activeLevel.state.boss) Object.assign(this.activeLevel.state.boss, msg.level.boss);
+        if (msg.level.colliders) {
+          for (const [id, cd] of Object.entries(msg.level.colliders)) {
+            const c = this.physics.colliders.get(id);
+            if (c) { c.x = cd.x; c.y = cd.y; c.z = cd.z; c.active = cd.active; }
+          }
+        }
+        if (msg.level.props) {
+          for (const [id, pd] of Object.entries(msg.level.props)) {
+            const p = this.physics.props.get(id);
+            if (p) { p.x = pd.x; p.y = pd.y; p.z = pd.z; p.frozenTimer = pd.frozenTimer; }
+          }
+        }
+      }
+    } else if (msg.type === 'fx_event') {
+      this._handleGameplayFx(msg.evt, false);
+    }
   }
 
   _popNextDialogue() {
     if (!this.dialogueQueue.length) return;
-    const key = this.dialogueQueue.shift();
-    const lines = DIALOGUE_LINES[key];
-    if (!lines) return;
-    lines.forEach((line, idx) => {
-      const tid = setTimeout(() => {
-        if (this.inGameplay && !this.paused) {
-          this.ui.showDialogue(line.speaker, line.role, line.text, 4.2);
-        }
-      }, idx * 4500);
+    const item = this.dialogueQueue.shift();
+    if (typeof item === 'object' && item.text) {
+      this.ui.showDialogue(item.speaker || 'Page-7', item.role || 'guide', item.text, 4.4);
+      const tid = setTimeout(() => { if (this.inGameplay && !this.paused) this._popNextDialogue(); }, 4600);
       this.dialogueTimeouts.push(tid);
-    });
+    }
   }
 
   _buildBotInput(botRole, dt) {
     const out = createEmptyInput();
     const bot = this.physics.bodies[botRole];
-    const leadRole = botRole === 'stitch' ? 'spark' : 'stitch';
-    const lead = this.physics.bodies[leadRole];
+    const lead = this.physics.bodies[botRole === 'stitch' ? 'spark' : 'stitch'];
+    if (bot.downed) { out.jumpJustPressed = Math.random() < dt * 4.5; return out; }
 
-    if (bot.downed) {
-      out.jumpJustPressed = Math.random() < dt * 4.5;
-      return out;
-    }
-
-    let targetX = lead.x + (botRole === 'stitch' ? -2.8 : 2.8);
-    let targetZ = lead.z + 1.2;
+    let tx = lead.x + (botRole === 'stitch' ? -2.8 : 2.8);
+    let tz = lead.z + 1.2;
     let action = null;
-
     if (this.botPingTimer > 0 && this.botPingTarget) {
-      this.botPingTimer -= dt;
-      targetX = this.botPingTarget.x;
-      targetZ = this.botPingTarget.z;
-    } else if (this.activeChapter?.getBotHint) {
-      const hint = this.activeChapter.getBotHint(botRole);
-      if (hint) {
-        const distLead = Math.hypot(lead.x - bot.x, lead.z - bot.z);
-        if (distLead < 26 || this.activeChapter.state.chapterId === 'ch3') {
-          targetX = hint.x;
-          targetZ = hint.z;
-          action = hint.action;
-        }
+      this.botPingTimer -= dt; tx = this.botPingTarget.x; tz = this.botPingTarget.z;
+    } else if (this.activeLevel?.getBotHint) {
+      const h = this.activeLevel.getBotHint(botRole);
+      if (h && (Math.hypot(lead.x - bot.x, lead.z - bot.z) < 28 || this.activeLevel.state.boss)) {
+        tx = h.x; tz = h.z; action = h.action;
       }
     }
-
-    const dx = targetX - bot.x;
-    const dz = targetZ - bot.z;
-    const dist = Math.hypot(dx, dz);
-    if (dist > 1.2) {
-      out.moveX = dx / dist;
-      out.moveZ = dz / dist;
-    }
-    if (lead.downed && Math.hypot(lead.x - bot.x, lead.z - bot.z) < 3.4) {
-      out.interactHeld = true;
-    }
+    const dx = tx - bot.x;
+    const dz = tz - bot.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 1.2) { out.moveX = dx / d; out.moveZ = dz / d; }
+    if (lead.downed && Math.hypot(lead.x - bot.x, lead.z - bot.z) < 3.6) out.interactHeld = true;
     if (action === 'primary' && Math.random() < dt * 1.4) out.primaryJustPressed = true;
     if (action === 'secondary' && Math.random() < dt * 1.4) out.secondaryJustPressed = true;
     if (action === 'secondary_hold') out.secondaryHeld = true;
@@ -786,28 +939,33 @@ class GameApp {
   }
 
   _stepSimulation(dt) {
+    // Cutscene Playback Mode
+    if (this.cutscene.isActive()) {
+      const inp = this.input.sampleSlot(0, true, false);
+      const skipHeld = inp.jumpHeld || this.input.keys.has('Space');
+      this.cutscene.update(dt, skipHeld);
+      const frame = this.cutscene.getFrameState();
+      this.ui.updateCutsceneOverlay(frame);
+      this.input.endFrame();
+      return;
+    }
+
     if (!this.inGameplay || this.paused) {
       this.input.pollMenuNavigation(dt);
       return;
     }
 
     this.totalRunTime += dt;
+    this.saveAccum += dt;
+    this.saves.recordPlayTime(dt);
+    if (this.saveAccum > 15) { this.saveAccum = 0; this.saves.persist(); }
+
     this.physics.beginStep();
-
     const p0 = this.input.sampleSlot(0, true, this.mode === 'local-coop');
-    const p1 = this.mode === 'local-coop'
-      ? this.input.sampleSlot(1, false, true)
-      : null;
+    const p1 = this.mode === 'local-coop' ? this.input.sampleSlot(1, false, true) : null;
 
-    if (p0.pauseJustPressed) {
-      this.setPaused(true);
-      this.input.endFrame();
-      return;
-    }
-    if (p0.viewJustPressed) {
-      this.splitScreen = !this.splitScreen;
-      this.ui.showToast(this.splitScreen ? 'Split-Screen View ON' : 'Full-Screen View ON');
-    }
+    if (p0.pauseJustPressed) { this.setPaused(true); this.input.endFrame(); return; }
+    if (p0.viewJustPressed) { this.splitScreen = !this.splitScreen; this.ui.showToast(this.splitScreen ? 'Split-Screen ON' : 'Full-Screen ON'); }
     if (p0.swapJustPressed && this.mode === 'solo-practice') {
       this.localRole = this.localRole === 'stitch' ? 'spark' : 'stitch';
       this.ui.showToast(`Now controlling ${this.localRole.toUpperCase()}`);
@@ -815,111 +973,72 @@ class GameApp {
 
     const partnerRole = this.localRole === 'stitch' ? 'spark' : 'stitch';
     const inputsByRole = { stitch: createEmptyInput(), spark: createEmptyInput() };
-
     inputsByRole[this.localRole] = p0;
-    if (this.mode === 'local-coop') {
-      inputsByRole[partnerRole] = p1;
-    } else if (this.mode === 'solo-practice' || (this.mode === 'online-host' && !this.net.partnerConnected)) {
+    if (this.mode === 'local-coop') inputsByRole[partnerRole] = p1;
+    else if (this.mode === 'solo-practice' || (this.mode === 'online-host' && !this.net.partnerConnected)) {
       inputsByRole[partnerRole] = this._buildBotInput(partnerRole, dt);
     }
 
-    // Update level world mechanics first (so moving platform delta carry works seamlessly)
     if (this.mode !== 'online-client') {
-      this.activeChapter.update(dt, (evt) => this._handleGameplayFx(evt));
-      processAbilities(this.activeChapter.state, this.physics, inputsByRole, (evt) => this._handleGameplayFx(evt));
+      this.activeLevel.update(dt, (evt) => this._handleGameplayFx(evt));
+      processAbilities(this.activeLevel.state, this.physics, inputsByRole, (evt) => this._handleGameplayFx(evt));
     }
 
-    // Step physics for local character (and partner in host/local/solo)
     this.physics.stepBody(this.localRole, inputsByRole[this.localRole], dt);
-    if (this.mode !== 'online-client') {
-      this.physics.stepBody(partnerRole, inputsByRole[partnerRole], dt);
-    }
+    if (this.mode !== 'online-client') this.physics.stepBody(partnerRole, inputsByRole[partnerRole], dt);
 
-    // Footstep/jump/dash audio for local player
     const lb = this.physics.bodies[this.localRole];
     for (const ev of lb.events) {
       if (ev === 'jump') this.audio.play('jump');
       else if (ev === 'double_jump') this.audio.play('doubleJump');
+      else if (ev === 'wall_jump') { this.audio.play('wall_jump'); this.particles.emit(lb.x, lb.y + 0.8, lb.z, '#F5C469', 6, 4, 0.35, -6); }
+      else if (ev === 'mantle') this.audio.play('mantle');
+      else if (ev === 'bounce') this.audio.play('bounce');
       else if (ev === 'dash') this.audio.play('dash');
-      else if (ev === 'land') this.audio.play('land');
-      else if (ev === 'downed') {
-        this.audio.play('heartDown');
-        this.dialogueQueue.push('partner_down');
-      }
+      else if (ev === 'land') { this.audio.play('land'); this.particles.emit(lb.x, lb.y + 0.1, lb.z, '#D7E0EA', 5, 3, 0.3, -4); }
+      else if (ev === 'downed') this.audio.play('heartDown');
     }
 
-    // Flush queued chapter banter
-    if (this.activeChapter.state.dialogueQueue?.length) {
-      this.dialogueQueue.push(...this.activeChapter.state.dialogueQueue);
-      this.activeChapter.state.dialogueQueue = [];
+    if (this.activeLevel.state.dialogueQueue?.length) {
+      this.dialogueQueue.push(...this.activeLevel.state.dialogueQueue);
+      this.activeLevel.state.dialogueQueue = [];
       this._popNextDialogue();
     }
 
-    // Chapter completion progression
-    if (this.activeChapter.state.completed && this.mode !== 'online-client') {
-      this.activeChapter.state.completed = false;
-      if (this.selectedChapterId === 'ch1') {
-        this.audio.play('victory');
-        this.launchChapter('ch2', true);
-      } else if (this.selectedChapterId === 'ch2') {
-        this.audio.play('victory');
-        this.launchChapter('ch3', true);
-      } else {
-        this._triggerVictory();
-      }
+    if (this.activeLevel.state.completed && this.mode !== 'online-client') {
+      this.activeLevel.state.completed = false;
+      this._handleLevelCompletion();
     }
 
-    // Network sync at 30 Hz
+    // 30Hz Multiplayer Sync
     this.syncAccum += dt;
     if (this.syncAccum >= 1 / 30 && this.net.partnerConnected) {
       this.syncAccum = 0;
       if (this.mode === 'online-host') {
-        const colState = {};
+        const colliders = {};
         for (const [id, c] of this.physics.colliders.entries()) {
-          colState[id] = { x: c.x, y: c.y, z: c.z, active: c.active };
+          if (!c.tags.includes('prop_proxy')) colliders[id] = { x: c.x, y: c.y, z: c.z, active: c.active };
         }
+        const props = {};
+        for (const [id, p] of this.physics.props.entries()) props[id] = { x: p.x, y: p.y, z: p.z, frozenTimer: p.frozenTimer };
         this.net.send({
           type: 'world_state',
-          hostBody: {
-            x: lb.x, y: lb.y, z: lb.z, yaw: lb.yaw, camYaw: lb.camYaw, camPitch: lb.camPitch,
-            scaleMode: lb.scaleMode, animState: lb.animState, hp: lb.hp, downed: lb.downed,
-          },
+          hostBody: { x: lb.x, y: lb.y, z: lb.z, yaw: lb.yaw, camYaw: lb.camYaw, camPitch: lb.camPitch, scaleMode: lb.scaleMode, animState: lb.animState, hp: lb.hp, downed: lb.downed },
           level: {
-            objective: this.activeChapter.state.objective,
-            checkpointZone: this.activeChapter.state.checkpointZone,
-            completed: this.activeChapter.state.completed,
-            mechanics: this.activeChapter.state.mechanics || null,
-            boss: this.activeChapter.state.boss ? {
-              hp: this.activeChapter.state.boss.hp,
-              phase: this.activeChapter.state.boss.phase,
-              shieldAngle: this.activeChapter.state.boss.shieldAngle,
-              shieldLocked: this.activeChapter.state.boss.shieldLocked,
-              coreExposed: this.activeChapter.state.boss.coreExposed,
-              defeated: this.activeChapter.state.boss.defeated,
-              finalOverloadProgress: this.activeChapter.state.boss.finalOverloadProgress,
-              shockwaves: this.activeChapter.state.boss.shockwaves,
-              orbs: this.activeChapter.state.boss.orbs,
-              meteors: this.activeChapter.state.boss.meteors,
-            } : null,
-            colliders: colState,
+            objective: this.activeLevel.state.objective,
+            checkpointZone: this.activeLevel.state.checkpointZone,
+            boss: this.activeLevel.state.boss ? { hp: this.activeLevel.state.boss.hp, phase: this.activeLevel.state.boss.phase, shieldAngle: this.activeLevel.state.boss.shieldAngle, coreExposed: this.activeLevel.state.boss.coreExposed, defeated: this.activeLevel.state.boss.defeated } : null,
+            colliders,
+            props,
           },
         });
       } else if (this.mode === 'online-client') {
         this.net.send({
           type: 'client_state',
           role: this.localRole,
-          body: {
-            x: lb.x, y: lb.y, z: lb.z, vx: lb.vx, vy: lb.vy, vz: lb.vz,
-            yaw: lb.yaw, camYaw: lb.camYaw, camPitch: lb.camPitch,
-            scaleMode: lb.scaleMode, animState: lb.animState, grounded: lb.grounded,
-          },
-          actions: p0.primaryJustPressed || p0.secondaryJustPressed || p0.secondaryHeld || p0.interactHeld || p0.pingJustPressed ? {
-            primaryJustPressed: p0.primaryJustPressed,
-            secondaryJustPressed: p0.secondaryJustPressed,
-            secondaryHeld: p0.secondaryHeld,
-            interactHeld: p0.interactHeld,
-            pingJustPressed: p0.pingJustPressed,
-          } : null,
+          body: { x: lb.x, y: lb.y, z: lb.z, vx: lb.vx, vy: lb.vy, vz: lb.vz, yaw: lb.yaw, camYaw: lb.camYaw, camPitch: lb.camPitch, scaleMode: lb.scaleMode, animState: lb.animState, grounded: lb.grounded },
+          actions: p0.primaryJustPressed || p0.secondaryJustPressed || p0.secondaryHeld || p0.interactHeld || p0.pingJustPressed
+            ? { primaryJustPressed: p0.primaryJustPressed, secondaryJustPressed: p0.secondaryJustPressed, secondaryHeld: p0.secondaryHeld, interactHeld: p0.interactHeld, pingJustPressed: p0.pingJustPressed } : null,
         });
       }
     }
@@ -928,151 +1047,152 @@ class GameApp {
   }
 
   _updateCameraForBody(camera, body, aspect) {
+    const speed = Math.hypot(body.vx, body.vz);
+    const targetFov = 60 + Math.min(11, Math.max(0, (speed - 8) * 0.9));
+    camera.fov += (targetFov - camera.fov) * 0.12;
     camera.aspect = Math.max(0.4, aspect);
     camera.updateProjectionMatrix();
 
-    const dist = body.scaleMode === 'giant' ? 13.5 : body.scaleMode === 'tiny' ? 7.0 : 10.2;
-    const pivotY = body.y + (body.scaleMode === 'giant' ? 3.2 : body.scaleMode === 'tiny' ? 1.1 : 2.1);
+    const dist = body.scaleMode === 'giant' ? 14.0 : body.scaleMode === 'tiny' ? 7.2 : 10.6;
+    const pivotY = body.y + (body.scaleMode === 'giant' ? 3.4 : body.scaleMode === 'tiny' ? 1.1 : 2.15);
     const ox = Math.sin(body.camYaw) * Math.cos(body.camPitch) * dist;
     const oy = Math.sin(body.camPitch) * dist;
     const oz = Math.cos(body.camYaw) * Math.cos(body.camPitch) * dist;
-
-    // Spring-arm raycast keeps camera in front of walls
-    const dirLen = Math.hypot(ox, oy, oz) || 1;
-    const hit = this.physics.raycast(
-      { x: body.x, y: pivotY, z: body.z },
-      { x: ox / dirLen, y: oy / dirLen, z: oz / dirLen },
-      dist
-    );
+    const len = Math.hypot(ox, oy, oz) || 1;
+    const hit = this.physics.raycast({ x: body.x, y: pivotY, z: body.z }, { x: ox / len, y: oy / len, z: oz / len }, dist);
     const safeDist = hit ? Math.max(2.6, hit.dist - 0.5) : dist;
-    camera.position.set(
-      body.x + (ox / dirLen) * safeDist,
-      Math.max(1.2, pivotY + (oy / dirLen) * safeDist),
-      body.z + (oz / dirLen) * safeDist
-    );
+    const shake = body.cameraShake > 0.01 ? (Math.random() - 0.5) * body.cameraShake * 0.45 : 0;
+    camera.position.set(body.x + (ox / len) * safeDist + shake, Math.max(1.2, pivotY + (oy / len) * safeDist + shake), body.z + (oz / len) * safeDist);
     camera.lookAt(body.x, pivotY - 0.3, body.z);
   }
 
   _syncVisuals(dt) {
-    const state = this.activeChapter.state;
+    const time = performance.now() * 0.001;
+    this.biomeEnv?.update?.(dt, time);
 
-    // Sync colliders
-    for (const [id, c] of this.physics.colliders.entries()) {
-      const mesh = this.colliderMeshes.get(id);
-      if (!mesh) continue;
-      mesh.visible = c.active;
-      mesh.position.set(c.x, c.y, c.z);
+    // Cutscene character choreography override
+    if (this.cutscene.isActive()) {
+      const f = this.cutscene.getFrameState();
+      if (f) {
+        if (f.stitchState?.pos) {
+          this.stitchRig.root.visible = true;
+          const sMock = { x: f.stitchState.pos[0], y: f.stitchState.pos[1], z: f.stitchState.pos[2], yaw: f.stitchState.facingYaw, vx: 0, vz: 0, animState: 'idle', animTime: time, downed: false, invulnTimer: 0, landSquash: 0, turnRate: 0 };
+          animateCharacterRig(this.stitchRig, sMock, dt, 1.0, f.stitchState.pose);
+        } else {
+          this.stitchRig.root.visible = false;
+        }
+        if (f.sparkState?.pos) {
+          this.sparkRig.root.visible = true;
+          const kMock = { x: f.sparkState.pos[0], y: f.sparkState.pos[1], z: f.sparkState.pos[2], yaw: f.sparkState.facingYaw, vx: 0, vz: 0, animState: 'idle', animTime: time, downed: false, invulnTimer: 0, landSquash: 0, turnRate: 0 };
+          animateCharacterRig(this.sparkRig, kMock, dt, 1.0, f.sparkState.pose);
+        } else {
+          this.sparkRig.root.visible = false;
+        }
+        if (f.guideState?.pos) {
+          this.guideRig.group.visible = true;
+          this.guideRig.group.position.set(f.guideState.pos[0], f.guideState.pos[1], f.guideState.pos[2]);
+          this.guideRig.update?.(dt, time);
+        } else {
+          this.guideRig.group.visible = false;
+        }
+      }
+      this.particles.update(dt);
+      return;
     }
 
-    // Characters & Page-7
-    const sScale = SCALE_MODES[this.physics.bodies.stitch.scaleMode]?.scale || 1;
-    const kScale = SCALE_MODES[this.physics.bodies.spark.scaleMode]?.scale || 1;
-    animateCharacterRig(this.stitchRig, this.physics.bodies.stitch, dt, sScale);
-    animateCharacterRig(this.sparkRig, this.physics.bodies.spark, dt, kScale);
+    this.stitchRig.root.visible = true;
+    this.sparkRig.root.visible = true;
+    this.guideRig.group.visible = true;
+
+    if (!this.activeLevel) return;
+    const state = this.activeLevel.state;
+
+    for (const [id, c] of this.physics.colliders.entries()) {
+      const m = this.colliderMeshes.get(id);
+      if (!m) continue;
+      m.visible = c.active;
+      m.position.set(c.x, c.y, c.z);
+    }
+    for (const [id, p] of this.physics.props.entries()) {
+      const entry = this.propMeshes.get(id);
+      if (!entry) continue;
+      entry.mesh.position.set(p.x, p.y, p.z);
+      if (entry.mat.emissive) {
+        entry.mat.emissive.set(p.frozenTimer > 0 ? '#E09F3E' : '#000000');
+        entry.mat.emissiveIntensity = p.frozenTimer > 0 ? 1.1 : 0;
+      }
+    }
+
+    animateCharacterRig(this.stitchRig, this.physics.bodies.stitch, dt, SCALE_MODES[this.physics.bodies.stitch.scaleMode]?.scale || 1);
+    animateCharacterRig(this.sparkRig, this.physics.bodies.spark, dt, SCALE_MODES[this.physics.bodies.spark.scaleMode]?.scale || 1);
 
     if (state.guidePos) {
       this.guideRig.group.position.set(state.guidePos.x, state.guidePos.y, state.guidePos.z);
       this.guideRig.group.lookAt(this.physics.bodies[this.localRole].x, state.guidePos.y, this.physics.bodies[this.localRole].z);
-      this.guideRig.wingL.rotation.y = 0.35 + Math.sin(state.time * 6.5) * 0.28;
-      this.guideRig.wingR.rotation.y = -0.35 - Math.sin(state.time * 6.5) * 0.28;
+      this.guideRig.update?.(dt, time);
     }
 
-    // Portal spin
-    if (this.dynamicVisuals.portal) {
-      this.dynamicVisuals.portal.children[0].rotation.z += dt * 1.2;
-    }
+    // Echo clone & Deployed Sun-Lantern
+    const ec = state.mechanics?.echoClone;
+    this.echoMesh.visible = Boolean(ec);
+    if (ec) this.echoMesh.position.set(ec.x, ec.y, ec.z);
+    const lp = state.mechanics?.deployedLanternPos;
+    this.lanternMesh.visible = Boolean(lp);
+    if (lp) this.lanternMesh.position.set(lp.x, lp.y + Math.sin(time * 3) * 0.15, lp.z);
 
-    // Wall gears & foundry rings
-    this.dynamicVisuals.wallGears.forEach((g, idx) => { g.rotation.z += dt * (idx % 2 === 0 ? 0.35 : -0.3); });
-    this.dynamicVisuals.foundryRings.forEach((r, idx) => { r.rotation.z += dt * (idx % 2 === 0 ? 0.5 : -0.4); });
-
-    // Chapter 1 grapple hooks + stasis ring
-    if (state.chapterId === 'ch1') {
-      (state.mechanics.grappleHooks || []).forEach((h, idx) => {
-        const mesh = this.dynamicVisuals.grappleHooks[idx];
-        if (mesh) {
-          mesh.position.set(h.x, h.y, h.z);
-          mesh.rotation.y += dt * 2.2;
-        }
-      });
-      const stId = state.mechanics.stasisId;
-      this.dynamicVisuals.stasisRing.visible = Boolean(stId);
-      if (stId) {
-        const targetPos = stId === 'steamGate' ? { x: 0, y: state.mechanics.gateY, z: -14 }
-          : stId === 'gearWheel' ? { x: 0, y: 4.5, z: -31 }
-          : stId === 'drawbridge' ? { x: 0, y: 1.5, z: -51.5 }
-          : { x: state.mechanics.pendulumX, y: 2.0, z: -61 };
-        this.dynamicVisuals.stasisRing.position.set(targetPos.x, targetPos.y, targetPos.z);
-        this.dynamicVisuals.stasisRing.rotation.z += dt * 2.4;
-      }
+    // Tether cables & beams!
+    const sp = this.physics.bodies.spark;
+    const st = this.physics.bodies.stitch;
+    this.tethers.updateBeam('rope', { x: sp.x, y: sp.y + 1.2, z: sp.z }, sp.ropeAnchor, '#67D3FF', Boolean(sp.ropeAnchor), 0.08);
+    if (state.boss && !state.boss.defeated) {
+      this.tethers.updateBeam('boss_s', { x: st.x, y: st.y + 1.2, z: st.z }, state.boss, '#F5C469', Boolean(state.boss.stitchChanneling), 0.18);
+      this.tethers.updateBeam('boss_k', { x: sp.x, y: sp.y + 1.2, z: sp.z }, state.boss, '#67D3FF', Boolean(state.boss.sparkChanneling), 0.18);
     } else {
-      this.dynamicVisuals.stasisRing.visible = false;
+      this.tethers.updateBeam('boss_s', null, null, null, false);
+      this.tethers.updateBeam('boss_k', null, null, null, false);
     }
 
-    // Ping ring decay
-    if (this.dynamicVisuals.pingTimer > 0) {
-      this.dynamicVisuals.pingTimer -= dt;
-      const pulse = 1 + Math.sin(this.dynamicVisuals.pingTimer * 8) * 0.25;
-      this.dynamicVisuals.pingRing.scale.setScalar(pulse);
-      if (this.dynamicVisuals.pingTimer <= 0) this.dynamicVisuals.pingRing.visible = false;
+    // Hooks, Shrines, Side Portals, Spore Caps, Gravity Wells, Exit Portal
+    this.dyn.grappleHooks.forEach((m, idx) => {
+      const h = state.puzzle?.grappleHooks[idx];
+      if (h) { m.position.set(h.x, h.y, h.z); m.rotation.y += dt * 2.2; }
+    });
+    this.dyn.shrines.forEach((s) => { s.mesh.visible = !s.ref.collected; s.mesh.rotation.y += dt * 1.8; });
+    this.dyn.sidePortals.forEach((spv) => { spv.mesh.rotation.z += dt * 1.6; });
+    this.dyn.sporeMeshes.forEach((sv) => { sv.mesh.scale.setScalar(sv.ref.sprouted ? 1.4 : 0.72); });
+    this.dyn.gravityMeshes.forEach((gv) => { gv.mesh.visible = Boolean(gv.ref.active); gv.mesh.rotation.y += dt * 1.2; });
+    if (this.dyn.portal) this.dyn.portal.children[0].rotation.z += dt * 1.2;
+
+    if (this.dyn.pingTimer > 0) {
+      this.dyn.pingTimer -= dt;
+      this.dyn.pingRing.scale.setScalar(1 + Math.sin(this.dyn.pingTimer * 8) * 0.25);
+      if (this.dyn.pingTimer <= 0) this.dyn.pingRing.visible = false;
     }
 
-    // Boss arena visuals
-    if (state.chapterId === 'ch3' && this.dynamicVisuals.bossRig && state.boss) {
-      const b = state.boss;
-      const rig = this.dynamicVisuals.bossRig;
-      rig.root.visible = !b.defeated;
-      rig.root.position.set(b.x, b.y + Math.sin(state.time * 2.2) * 0.35, b.z);
-      rig.shieldGroup.rotation.y = b.shieldAngle;
-      rig.crown.rotation.z += dt * 0.6;
-      rig.innerRing.rotation.x += dt * 0.8;
-      rig.coreMat.emissiveIntensity = b.damageFlash > 0 ? 4.0 : b.coreExposed ? 2.8 : 1.1;
-      rig.coreMat.color.set(b.coreExposed ? '#67D3FF' : '#FF9A5C');
+    if (this.dyn.bossRig && state.boss) {
+      this.dyn.bossRig.root.visible = !state.boss.defeated;
+      this.dyn.bossRig.updateVisual?.(state.boss, dt, time);
 
-      // Dual beam overload in Phase 3
-      const updateBeam = (mesh, fromBody, active) => {
-        mesh.visible = active;
-        if (!active) return;
-        const a = new THREE.Vector3(fromBody.x, fromBody.y + 1.2, fromBody.z);
-        const c = new THREE.Vector3(b.x, b.y, b.z);
-        const mid = a.clone().add(c).multiplyScalar(0.5);
-        mesh.position.copy(mid);
-        mesh.scale.set(1, a.distanceTo(c), 1);
-        mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), c.clone().sub(a).normalize());
-      };
-      updateBeam(this.dynamicVisuals.stitchBeam, this.physics.bodies.stitch, b.stitchChanneling);
-      updateBeam(this.dynamicVisuals.sparkBeam, this.physics.bodies.spark, b.sparkChanneling);
-
-      // Shockwaves
-      while (this.dynamicVisuals.shockwaveMeshes.length < b.shockwaves.length) {
-        const swMesh = new THREE.Mesh(
-          new THREE.TorusGeometry(1, 0.14, 8, 40),
-          new THREE.MeshBasicMaterial({ color: '#FF6B52', transparent: true, opacity: 0.88 })
-        );
-        swMesh.rotation.x = Math.PI / 2;
-        this.worldGroup.add(swMesh);
-        this.dynamicVisuals.shockwaveMeshes.push(swMesh);
+      // Boss shockwaves / orbs / meteors
+      while (this.dyn.shockwaveMeshes.length < (state.boss.shockwaves?.length || 0)) {
+        const sw = new THREE.Mesh(new THREE.TorusGeometry(1, 0.16, 8, 40), new THREE.MeshBasicMaterial({ color: '#FF6B52', transparent: true, opacity: 0.9 }));
+        sw.rotation.x = Math.PI / 2;
+        this.worldGroup.add(sw);
+        this.dyn.shockwaveMeshes.push(sw);
       }
-      this.dynamicVisuals.shockwaveMeshes.forEach((m, idx) => {
-        const sw = b.shockwaves[idx];
+      this.dyn.shockwaveMeshes.forEach((m, idx) => {
+        const sw = state.boss.shockwaves?.[idx];
         m.visible = Boolean(sw);
-        if (sw) {
-          m.position.set(b.x, 1.0, b.z);
-          m.scale.set(sw.r, sw.r, 1);
-        }
+        if (sw) { m.position.set(state.boss.x, sw.y || 1.0, state.boss.z); m.scale.set(sw.r, sw.r, 1); }
       });
 
-      // Volatility orbs
-      while (this.dynamicVisuals.orbMeshes.length < b.orbs.length) {
-        const oMesh = new THREE.Mesh(
-          new THREE.SphereGeometry(0.68, 12, 10),
-          new THREE.MeshStandardMaterial({ color: '#FF7D45', emissive: '#FF5E47', emissiveIntensity: 1.5 })
-        );
-        this.worldGroup.add(oMesh);
-        this.dynamicVisuals.orbMeshes.push(oMesh);
+      while (this.dyn.orbMeshes.length < (state.boss.orbs?.length || 0)) {
+        const om = new THREE.Mesh(new THREE.SphereGeometry(0.68, 12, 10), new THREE.MeshStandardMaterial({ color: '#FF7D45', emissive: '#FF5E47', emissiveIntensity: 1.8 }));
+        this.worldGroup.add(om);
+        this.dyn.orbMeshes.push(om);
       }
-      this.dynamicVisuals.orbMeshes.forEach((m, idx) => {
-        const o = b.orbs[idx];
+      this.dyn.orbMeshes.forEach((m, idx) => {
+        const o = state.boss.orbs?.[idx];
         m.visible = Boolean(o);
         if (o) {
           m.position.set(o.x, o.y, o.z);
@@ -1081,35 +1201,17 @@ class GameApp {
         }
       });
 
-      // Meteor telegraph circles
-      while (this.dynamicVisuals.meteorMeshes.length < b.meteors.length) {
-        const mt = new THREE.Mesh(
-          new THREE.RingGeometry(0.4, 2.3, 24),
-          new THREE.MeshBasicMaterial({ color: '#E05A47', side: THREE.DoubleSide, transparent: true, opacity: 0.55 })
-        );
+      while (this.dyn.meteorMeshes.length < (state.boss.meteors?.length || 0)) {
+        const mt = new THREE.Mesh(new THREE.RingGeometry(0.4, 2.3, 24), new THREE.MeshBasicMaterial({ color: '#E05A47', side: THREE.DoubleSide, transparent: true, opacity: 0.6 }));
         mt.rotation.x = -Math.PI / 2;
         this.worldGroup.add(mt);
-        this.dynamicVisuals.meteorMeshes.push(mt);
+        this.dyn.meteorMeshes.push(mt);
       }
-      this.dynamicVisuals.meteorMeshes.forEach((m, idx) => {
-        const mt = b.meteors[idx];
+      this.dyn.meteorMeshes.forEach((m, idx) => {
+        const mt = state.boss.meteors?.[idx];
         m.visible = Boolean(mt);
-        if (mt) {
-          m.position.set(mt.x, 0.9, mt.z);
-          const s = 0.5 + (mt.timer / mt.maxTimer) * 0.5;
-          m.scale.set(s, s, 1);
-        }
+        if (mt) { m.position.set(mt.x, 0.9, mt.z); const s = 0.5 + (mt.timer / mt.maxTimer) * 0.5; m.scale.set(s, s, 1); }
       });
-    }
-
-    // Pad glow
-    for (const p of this.dynamicVisuals.pads) {
-      let lit = false;
-      if (p.id === 'ch1_pad_stitch') lit = state.mechanics?.stitchOnPad;
-      else if (p.id === 'ch1_pad_spark') lit = state.mechanics?.sparkOnPad;
-      else if (p.id === 'ch3_pad_left') lit = state.boss?.leftPadLit;
-      else if (p.id === 'ch3_pad_right') lit = state.boss?.rightPadLit;
-      p.mat.emissiveIntensity = lit ? 2.2 : 0.45;
     }
 
     this.particles.update(dt);
@@ -1118,51 +1220,49 @@ class GameApp {
   _renderFrame() {
     const w = this.canvas.clientWidth || window.innerWidth;
     const h = this.canvas.clientHeight || window.innerHeight;
-    const leftBody = this.physics.bodies[this.localRole];
-    const partnerRole = this.localRole === 'stitch' ? 'spark' : 'stitch';
-    const rightBody = this.physics.bodies[partnerRole];
 
-    if (!this.inGameplay) {
-      // Gentle scenic showcase camera behind title/lobby screens
-      const t = performance.now() * 0.00025;
-      this.camLeft.aspect = w / Math.max(1, h);
-      this.camLeft.updateProjectionMatrix();
-      this.camLeft.position.set(Math.sin(t) * 16, 11, 14 + Math.cos(t) * 4);
-      this.camLeft.lookAt(0, 3, -18);
-      this.renderer.setViewport(0, 0, w, h);
-      this.renderer.setScissor(0, 0, w, h);
-      this.renderer.render(this.scene, this.camLeft);
+    if (this.cutscene.isActive()) {
+      const f = this.cutscene.getFrameState();
+      if (f) {
+        this.camLeft.fov = 52;
+        this.camLeft.aspect = w / Math.max(1, h);
+        this.camLeft.updateProjectionMatrix();
+        this.camLeft.position.set(f.camPos[0], f.camPos[1], f.camPos[2]);
+        this.camLeft.lookAt(f.lookAt[0], f.lookAt[1], f.lookAt[2]);
+      }
+      this.postFx.render({ camLeft: this.camLeft, camRight: this.camLeft, splitScreen: false, width: w, height: h });
       this.ui.updatePartnerMarker(false);
       return;
     }
 
+    if (!this.inGameplay) {
+      const t = performance.now() * 0.00022;
+      this.camLeft.fov = 58;
+      this.camLeft.aspect = w / Math.max(1, h);
+      this.camLeft.updateProjectionMatrix();
+      this.camLeft.position.set(Math.sin(t) * 18, 12, 16 + Math.cos(t) * 5);
+      this.camLeft.lookAt(0, 3, -18);
+      this.postFx.render({ camLeft: this.camLeft, camRight: this.camLeft, splitScreen: false, width: w, height: h });
+      this.ui.updatePartnerMarker(false);
+      return;
+    }
+
+    const leftBody = this.physics.bodies[this.localRole];
+    const partnerRole = this.localRole === 'stitch' ? 'spark' : 'stitch';
+    const rightBody = this.physics.bodies[partnerRole];
+
     if (this.splitScreen) {
       const half = Math.floor(w / 2);
-      // Left Viewport: Local player
       this._updateCameraForBody(this.camLeft, leftBody, half / Math.max(1, h));
-      this.renderer.setViewport(0, 0, half, h);
-      this.renderer.setScissor(0, 0, half, h);
-      this.renderer.render(this.scene, this.camLeft);
-
-      // Right Viewport: Partner live third-person camera!
       this._updateCameraForBody(this.camRight, rightBody, (w - half) / Math.max(1, h));
-      this.renderer.setViewport(half, 0, w - half, h);
-      this.renderer.setScissor(half, 0, w - half, h);
-      this.renderer.render(this.scene, this.camRight);
+      this.postFx.render({ camLeft: this.camLeft, camRight: this.camRight, splitScreen: true, width: w, height: h });
       this.ui.updatePartnerMarker(false);
     } else {
-      // Full-screen mode with projected partner waypoint badge
       this._updateCameraForBody(this.camLeft, leftBody, w / Math.max(1, h));
-      this.renderer.setViewport(0, 0, w, h);
-      this.renderer.setScissor(0, 0, w, h);
-      this.renderer.render(this.scene, this.camLeft);
-
-      const pos = new THREE.Vector3(rightBody.x, rightBody.y + 2.1, rightBody.z);
-      pos.project(this.camLeft);
+      this.postFx.render({ camLeft: this.camLeft, camRight: this.camLeft, splitScreen: false, width: w, height: h });
+      const pos = new THREE.Vector3(rightBody.x, rightBody.y + 2.2, rightBody.z).project(this.camLeft);
       const dist = Math.round(Math.hypot(rightBody.x - leftBody.x, rightBody.z - leftBody.z));
-      const sx = Math.max(48, Math.min(w - 48, (pos.x * 0.5 + 0.5) * w));
-      const sy = Math.max(64, Math.min(h - 64, (-pos.y * 0.5 + 0.5) * h));
-      this.ui.updatePartnerMarker(true, sx, sy, `${partnerRole.toUpperCase()} · ${dist}m`);
+      this.ui.updatePartnerMarker(true, Math.max(48, Math.min(w - 48, (pos.x * 0.5 + 0.5) * w)), Math.max(64, Math.min(h - 64, (-pos.y * 0.5 + 0.5) * h)), `${partnerRole.toUpperCase()} · ${dist}m`);
     }
   }
 
@@ -1170,21 +1270,18 @@ class GameApp {
     const tick = (now) => {
       const frameDt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameTime) / 1000));
       this.lastFrameTime = now;
-
       this.simAccum += frameDt;
       while (this.simAccum >= PHYSICS.fixedDt) {
         this._stepSimulation(PHYSICS.fixedDt);
         this.simAccum -= PHYSICS.fixedDt;
       }
-
       this._syncVisuals(frameDt);
       this.ui.tickTimers(frameDt);
-
       if (this.inGameplay && !this.paused) {
         const partnerRole = this.localRole === 'stitch' ? 'spark' : 'stitch';
         this.ui.updateHUD({
-          chapter: this.activeChapterMeta,
-          state: this.activeChapter.state,
+          label: this.activeLabel,
+          state: this.activeLevel.state,
           leftBody: this.physics.bodies[this.localRole],
           rightBody: this.physics.bodies[partnerRole],
           leftGlyphs: this.input.getGlyphs(0),
@@ -1195,7 +1292,6 @@ class GameApp {
           mode: this.mode,
         });
       }
-
       this._renderFrame();
       requestAnimationFrame(tick);
     };
@@ -1203,6 +1299,4 @@ class GameApp {
   }
 }
 
-window.addEventListener('DOMContentLoaded', () => {
-  new GameApp();
-});
+window.addEventListener('DOMContentLoaded', () => { new GameApp(); });

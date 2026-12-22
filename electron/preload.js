@@ -18,4 +18,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   toggleFullscreen: () => ipcRenderer.invoke('app:toggle-fullscreen'),
   quitApp: () => ipcRenderer.invoke('app:quit'),
   getSystemInfo: () => ipcRenderer.invoke('app:system-info'),
+  saveLoad: () => ipcRenderer.invoke('save:load'),
+  saveWrite: (data) => ipcRenderer.invoke('save:write', data),
 });

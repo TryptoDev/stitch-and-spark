@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('path');
+const fs = require('fs');
 const os = require('os');
 const { app, BrowserWindow, ipcMain, session } = require('electron');
 const { EmbeddedHostServer, DirectClientConnection, getLocalIPv4Addresses } = require('./host-server');
@@ -108,6 +109,29 @@ ipcMain.handle('app:system-info', () => ({
   version: app.getVersion(),
   addresses: getLocalIPv4Addresses(),
 }));
+
+const getSaveFilePath = () => path.join(app.getPath('userData'), 'stitch-spark-saves.json');
+
+ipcMain.handle('save:load', () => {
+  try {
+    const file = getSaveFilePath();
+    if (!fs.existsSync(file)) return null;
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (_) {
+    return null;
+  }
+});
+
+ipcMain.handle('save:write', (_event, data) => {
+  try {
+    const file = getSaveFilePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+    return { ok: true, path: file };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
 
 app.whenReady().then(() => {
   createMainWindow();

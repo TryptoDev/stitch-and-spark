@@ -39,22 +39,24 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: false
-          name: Stitch & Spark - Rift for Two (${{ github.ref_name }})
+          name: Stitch & Spark — Rift for Two Director's Cut (${{ github.ref_name }})
           body: |
-            ## Stitch & Spark: Rift for Two — PC Standalone Release
+            ## Stitch & Spark: Rift for Two — Director's Cut (${{ github.ref_name }})
 
-            A 3D online split-screen co-op action-platformer inspired by *It Takes Two* and *Split Fiction*, with full **Xbox**, **PlayStation DualShock/DualSense**, and **Keyboard + Mouse** support.
+            Major graphics, physics, narrative, and 18–24+ hour co-op content overhaul!
 
             ### Downloads
-            - **Windows Portable (no install needed):** `Stitch-and-Spark-1.0.0-Portable.exe`
-            - **Windows Installer:** `Stitch-and-Spark-Setup-1.0.0.exe`
-            - **Linux / Steam Deck:** `Stitch-and-Spark-1.0.0.AppImage`
+            - **Windows Portable (no install needed):** `Stitch-and-Spark-2.0.0-Portable.exe`
+            - **Windows Setup Installer:** `Stitch-and-Spark-Setup-2.0.0.exe`
+            - **Linux / Steam Deck:** `Stitch.and.Spark.-.Rift.for.Two-2.0.0.AppImage`
 
-            ### How to Play Online Co-op (One Player Hosts)
-            1. Both players download and launch the `.exe`.
-            2. **Host** clicks **Host Online Co-op** — share the **6-letter Room Code** (works over the internet with zero port-forwarding!) or the **Direct LAN/VPN IP:Port**.
-            3. **Friend** clicks **Join Friend's Game**, enters the Room Code (or IP:Port), picks **Stitch** or **Spark**, and the host clicks **Launch Adventure**!
-            4. Press **View / Create / V** anytime to toggle between **It Takes Two Split-Screen** and **Full-Screen View**.
+            ### What's New in v2.0.0 Director's Cut
+            - **PBR/HDR Graphics & Physics Overhaul:** 512×512 normal-mapped & roughness-mapped PBR textures (`MeshPhysicalMaterial` clearcoat), HDR Image-Based Lighting (`RoomEnvironment`), dual-viewport `UnrealBloomPass` + ACES filmic grading (with Ultra / High / Performance presets), custom GLSL sky-domes + megastructure vistas + 450 atmospheric particles, `RoundedBoxGeometry` beveled architecture, 2-segment multi-jointed characters with 5-node Verlet cloth scarf & gimbal jet-thrusters, slopes, wall-slide/wall-jump, automatic ledge-mantle, pendulum rope grapple-swings, and dynamic rigid-body stasis cubes!
+            - **5-Act, 10-Chapter Handcrafted Campaign** with 5 distinct asymmetric ability kits and **5 multi-phase bosses** (*Warden Pendulum*, *Volt-Forge Goliath*, *Thorn-Weaver Hydra*, *The Censor Sentinel*, and 4-phase *Archivist Prime*).
+            - **14 Multi-Shot 3D Cutscenes & 20 Memory Echoes:** Follow estranged co-founders Pip "Stitch" Vance & Nova "Spark" Lin with widescreen letterbox bars, voice acting (WebSpeech + synth blips), hold-to-skip, and a replayable **Cutscene Theater**.
+            - **4 *Split Fiction*-Style Side Rifts** & **4 Competitive Co-op Minigames** with a persistent Rivalry Scoreboard.
+            - **50-Tier Infinite Loom Expeditions:** Deterministic seeded co-op runs composing 24 room archetypes, 8 Plot-Twist modifiers, **12 Unlockable Relics**, and **4 Creator Skins**.
+            - **3 Persistent Disk Save Slots** + online co-op Room Codes & Direct LAN/VPN hosting + full Xbox / PlayStation / KB+M support.
           files: |
             dist/*.exe
 
